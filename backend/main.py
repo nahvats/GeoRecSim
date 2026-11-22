@@ -7,7 +7,7 @@ Endpoints (all under ``/api``) let the browser stream only what it needs:
 * ``GET  /api/runs``                           — list all known runs (no geometry)
 * ``GET  /api/runs/{id}``                      — run summary + view/bounds
 * ``GET  /api/runs/{id}/events``               — SSE per-day progress
-* ``GET  /api/runs/{id}/timeline?condition&seed&t0&t1&bbox`` — windowed keyframes
+* ``GET  /api/runs/{id}/day/{day}?condition&seed``          — one day's trips + stays
 * ``GET  /api/runs/{id}/positions?condition&seed&t&bbox``    — exact-instant positions
 * ``GET  /api/runs/{id}/trips/{trip_id}/geometry?condition&seed`` — full route
 * ``GET  /api/runs/{id}/pois?seed&bbox``            — viewport POIs
@@ -28,6 +28,8 @@ Run (dev):
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import json
 import os
 import queue
@@ -38,7 +40,7 @@ from typing import Optional
 # Make the engine importable even without `pip install -e .` (repo root on path).
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import StreamingResponse
@@ -269,43 +271,59 @@ def open_stored(run_id: str) -> dict:
     return {"run_id": run_id, "status": status}
 
 
-# ── Geometry / positions (the streamed, viewport-culled payloads) ─────────────
+# ── Map data (one simulated day at a time) ──────────────────────────────────
 
-def _require_seed_viz(run_id: str, condition: Optional[str], seed: Optional[int]):
-    """Geometry for one (condition, seed) of a study. Unknown or omitted values
+def _require_map(run_id: str, condition: Optional[str], seed: Optional[int]):
+    """Map data for one (condition, seed) of a study. Unknown or omitted values
     fall back to the study's defaults rather than 404ing, so a stale bookmark
     still renders something."""
     run = _require_run(run_id)
-    sv = run.viz(condition, seed)
-    if sv is None:
-        raise HTTPException(status_code=404, detail="no geometry for this study")
-    return run, sv
+    src = run.viz(condition, seed)
+    if src is None:
+        raise HTTPException(status_code=404, detail="no map data for this study")
+    try:
+        return src, src.store()
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="this study's map data is missing on disk")
 
 
-def _resolved_condition(run, condition: Optional[str]) -> str:
-    return condition if run.has_condition(condition) else run.default_condition()
+def _etag_matches(header: Optional[str], etag: str) -> bool:
+    if not header:
+        return False
+    tags = [t.strip() for t in header.split(",")]
+    return "*" in tags or etag in tags or f"W/{etag}" in tags
 
 
-@app.get("/api/runs/{run_id}/timeline")
-def timeline(
+@app.get("/api/runs/{run_id}/day/{day}")
+def day_payload(
     run_id: str,
+    day: int,
+    request: Request,
     condition: Optional[str] = Query(None),
     seed: Optional[int] = Query(None),
-    t0: float = Query(0.0),
-    t1: Optional[float] = Query(None),
-    bbox: Optional[str] = Query(None),
-) -> dict:
-    run, sv = _require_seed_viz(run_id, condition, seed)
-    hi = sv.time_span if t1 is None else t1
-    box = _parse_bbox(bbox)
-    return {
-        "condition": _resolved_condition(run, condition),
-        "seed": sv.seed,
-        "t0": t0,
-        "t1": hi,
-        "trips": viz.window_trips(sv.merged, t0, hi, box),
-        "stays": viz.window_stays(sv.merged, t0, hi, box),
-    }
+) -> Response:
+    """Every trip and stay touching simulated day ``day``, metro-wide, in the
+    compact layout documented in viz.py. Sent as stored — already gzipped — so
+    serving a day costs one zip-member read.
+
+    The bytes never change for a given store, so the ETag (file identity) lets
+    the browser revalidate a cached day with a body-less 304.
+    """
+    src, path = _require_map(run_id, condition, seed)
+    st = os.stat(path)
+    etag = '"%s-%x-%x-%d"' % (hashlib.sha1(path.encode()).hexdigest()[:8],
+                               st.st_mtime_ns, st.st_size, day)
+    headers = {"ETag": etag, "Cache-Control": "private, no-cache", "Vary": "Accept-Encoding"}
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return Response(status_code=304, headers=headers)
+    gz = viz.read_day_gz(path, day) if day >= 0 else None
+    if gz is None:
+        raise HTTPException(status_code=404, detail="day out of range")
+    if "gzip" in request.headers.get("accept-encoding", "").lower():
+        # GZipMiddleware leaves a response that already has Content-Encoding alone.
+        return Response(gz, media_type="application/json",
+                        headers={**headers, "Content-Encoding": "gzip"})
+    return Response(gzip.decompress(gz), media_type="application/json", headers=headers)
 
 
 @app.get("/api/runs/{run_id}/positions")
@@ -316,12 +334,14 @@ def positions(
     t: float = Query(0.0),
     bbox: Optional[str] = Query(None),
 ) -> dict:
-    run, sv = _require_seed_viz(run_id, condition, seed)
+    src, path = _require_map(run_id, condition, seed)
+    last = viz.store_num_days(src.time_span) - 1
+    payload = viz.read_day(path, min(max(int(t // viz.DAY_MINUTES), 0), last))
     return {
-        "condition": _resolved_condition(run, condition),
-        "seed": sv.seed,
+        "condition": src.condition,
+        "seed": src.seed,
         "t": t,
-        "positions": viz.positions_at(sv.merged, t, _parse_bbox(bbox)),
+        "positions": viz.positions_at(payload, t, _parse_bbox(bbox)) if payload else [],
     }
 
 
@@ -332,11 +352,16 @@ def trip_geometry(
     condition: Optional[str] = Query(None),
     seed: Optional[int] = Query(None),
 ) -> dict:
-    _run, sv = _require_seed_viz(run_id, condition, seed)
-    mv = sv.trip_index.get(trip_id)
-    if mv is None:
+    # trip_id is "<agent>-<day>-<index>"; the trip starts in, so is stored in, <day>.
+    parts = trip_id.split("-")
+    if len(parts) != 3 or not all(p.isdigit() for p in parts):
         raise HTTPException(status_code=404, detail="unknown trip id")
-    return viz.trip_geometry(mv)
+    _src, path = _require_map(run_id, condition, seed)
+    payload = viz.read_day(path, int(parts[1]))
+    geom = viz.trip_geometry(payload, trip_id) if payload else None
+    if geom is None:
+        raise HTTPException(status_code=404, detail="unknown trip id")
+    return geom
 
 
 @app.get("/api/runs/{run_id}/pois")

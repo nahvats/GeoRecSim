@@ -111,6 +111,17 @@ class PlaceDynamics:
 
     Deterministic (pure counters, no RNG); shared by every recommender in the
     stack so a like on one platform raises the POI's public prominence on all.
+
+    The same signals are part of the agents' activity benefit
+    (``Simulation.activity_benefit``: ``quality`` and the footfall share), so
+    agents and recommenders must read the same numbers. :meth:`publish`
+    freezes the counters as they stand; from then on ``rating``,
+    ``review_count`` and ``popularity`` report the published state, while
+    visits and feedback keep accumulating in the live counters. The
+    simulation publishes at the start of every day, before anyone plans, so a
+    venue is worth the same when an agent plans its evening, when a platform
+    ranks it and when the trip is credited. Until the first ``publish`` the
+    live counters are read directly.
     """
 
     def __init__(self, catalog: Sequence[Place], config: Optional[Dict[str, float]] = None):
@@ -132,6 +143,22 @@ class PlaceDynamics:
         self.visits: Dict[str, int] = {}
         self.likes: Dict[str, int] = {}
         self.dislikes: Dict[str, int] = {}
+        # (visits, likes, dislikes) as last published, or None before the
+        # first publish (the live counters are then read directly).
+        self._published: Optional[Tuple[Dict[str, int], Dict[str, int], Dict[str, int]]] = None
+        from . import params as _params
+
+        self._quality_lo, self._quality_hi = (
+            float(v) for v in _params.CATALOG_PARAMS["rating_range"])
+
+    def publish(self) -> None:
+        """Freeze the counters: the state everyone reads until the next call."""
+        self._published = (dict(self.visits), dict(self.likes), dict(self.dislikes))
+
+    def _counters(self) -> Tuple[Dict[str, int], Dict[str, int], Dict[str, int]]:
+        if self._published is not None:
+            return self._published
+        return self.visits, self.likes, self.dislikes
 
     def record_visit(self, place_id: str) -> None:
         if place_id:
@@ -147,8 +174,9 @@ class PlaceDynamics:
 
     def rating(self, place: Place) -> float:
         base_rating = self._base.get(place.place_id, (place.rating, 0, 0.0))[0]
-        likes = self.likes.get(place.place_id, 0)
-        dislikes = self.dislikes.get(place.place_id, 0)
+        _visits, all_likes, all_dislikes = self._counters()
+        likes = all_likes.get(place.place_id, 0)
+        dislikes = all_dislikes.get(place.place_id, 0)
         if likes == 0 and dislikes == 0:
             return base_rating
         blended = (
@@ -158,10 +186,26 @@ class PlaceDynamics:
 
     def review_count(self, place: Place) -> int:
         base = self._base.get(place.place_id, (0.0, place.review_count, 0.0))[1]
-        return base + self.likes.get(place.place_id, 0) + self.dislikes.get(place.place_id, 0)
+        _visits, likes, dislikes = self._counters()
+        return base + likes.get(place.place_id, 0) + dislikes.get(place.place_id, 0)
 
     def popularity(self, place: Place) -> float:
-        return self.popularity_prior_visits + self.visits.get(place.place_id, 0)
+        return self.popularity_prior_visits + self._counters()[0].get(place.place_id, 0)
+
+    def quality(self, place: Place) -> float:
+        """The venue's rating on the activity benefit's quality scale: the
+        catalog's rating range mapped to 0-1 (params.ACTIVITY_BENEFIT). Linear
+        in stars and not clipped."""
+        return (self.rating(place) - self._quality_lo) / (self._quality_hi - self._quality_lo)
+
+    def popularity_shares(self, places: Sequence[Place]) -> Optional[List[float]]:
+        """Each place's footfall relative to the busiest of ``places``, in
+        [0, 1], or None when none of them has any footfall yet."""
+        raw = [max(0.0, self.popularity(p)) for p in places]
+        peak = max(raw) if raw else 0.0
+        if peak <= 0.0:
+            return None
+        return [r / peak for r in raw]
 
     def snapshot(self, place_id: str) -> Dict[str, float]:
         """Current dynamic state for one place (diagnostics)."""
@@ -170,6 +214,15 @@ class PlaceDynamics:
             "likes": self.likes.get(place_id, 0),
             "dislikes": self.dislikes.get(place_id, 0),
         }
+
+
+def venue_quality(rating: float) -> float:
+    """A star rating on the activity benefit's quality scale: the catalog's
+    rating range mapped to 0-1, linear and not clipped (params.ACTIVITY_BENEFIT)."""
+    from . import params
+
+    lo, hi = params.CATALOG_PARAMS["rating_range"]
+    return (float(rating) - lo) / (hi - lo)
 
 
 def _normalize(values: Sequence[float]) -> List[float]:
@@ -604,10 +657,18 @@ RECOMMENDER_PRESETS: Dict[str, Dict[str, float]] = {
     # and the gates had little to improve on. Raised to 0.115 (25% of the base
     # score) on 2026-10-23, which puts Standard RS at a mean eval-day utility of
     # 0.226 (2,000 agents x 30 days, 8 metros x 2 seeds; 0.10 gave 0.191, 0.12
-    # gave 0.233). Studies run at other values stay in the website's Storage tab.
+    # gave 0.233). Raised to 0.16 (31%) on 2026-11-18, after the activity
+    # benefit gained live popularity (params.ACTIVITY_BENEFIT): at 0.115 the
+    # popularity term locked Standard RS onto each subtype's busiest venue,
+    # however far, and it fell below No RS in all 8 metros. Pilot (Houston, LA,
+    # Miami, NYC x 2 seeds, 2,000 agents x 30 days), mean eval-day utility of
+    # Standard / No RS 0.290: 0.115 -> 0.176, 0.14 -> 0.273, 0.16 -> 0.320,
+    # 0.20 -> 0.372 (as high as PUP). 0.16 is the smallest value that beats No
+    # RS in every pilot metro with No RS < Standard < PUP < RM < Oracle in each.
+    # Studies run at other values stay in the website's Storage tab.
     "Personalized": {
         "w_rating": 0.15, "w_relevance": 0.10,
-        "w_proximity": 0.115, "w_popularity": 0.10, "personalization_lambda": 0.35,
+        "w_proximity": 0.16, "w_popularity": 0.10, "personalization_lambda": 0.35,
         "distance_scale_km": 5.0, "popularity_gamma": 1.0,
     },
     "Viral": {
@@ -716,14 +777,30 @@ class ConfigurableRecommender(RecommenderSystem):
         behavioural difference between arms. The caller instead drops the term
         and renormalizes over the components that do exist.
         """
-        raw = [max(0.0, self._popularity(p)) for p in places]
+        shares = self._popularity_shares(places)
+        if shares is None:
+            return None
+        return {
+            places[i].place_id: shares[i] ** self.popularity_gamma
+            for i in range(len(places))
+        }
+
+    def _popularity_shares(self, places: Sequence[Place]) -> Optional[List[float]]:
+        """Footfall relative to the busiest of ``places`` (None before any
+        footfall): the popularity the agents' activity benefit uses."""
+        if self.dynamics is not None:
+            return self.dynamics.popularity_shares(places)
+        raw = [max(0.0, p.popularity) for p in places]
         peak = max(raw) if raw else 0.0
         if peak <= 0.0:
             return None
-        return {
-            places[i].place_id: (raw[i] / peak) ** self.popularity_gamma
-            for i in range(len(places))
-        }
+        return [r / peak for r in raw]
+
+    def _quality(self, place: Place) -> float:
+        """The venue's rating on the activity benefit's quality scale."""
+        if self.dynamics is not None:
+            return self.dynamics.quality(place)
+        return venue_quality(place.rating)
 
     def _query_interest_sets(self, user: UserContext, leisure_subtype: str):
         query_tokens = list(user.query_keywords) or list(
@@ -762,7 +839,17 @@ class ConfigurableRecommender(RecommenderSystem):
             scored.sort(key=lambda r: (-r.score, r.place.place_id))
             return scored[: max(1, top_k)]
 
-        popularity_by_id = self._popularity_components(candidates)
+        # Footfall shares once: the ranking's popularity term is the share
+        # raised to gamma (_popularity_components), and the plain share is
+        # reported for the welfare layer.
+        shares = self._popularity_shares(candidates)
+        share_by_id = (
+            {p.place_id: sh for p, sh in zip(candidates, shares)} if shares is not None else {}
+        )
+        popularity_by_id = (
+            {pid: sh ** self.popularity_gamma for pid, sh in share_by_id.items()}
+            if shares is not None else None
+        )
         query_set, interest_set = self._query_interest_sets(user, leisure_subtype)
 
         # Base score over the components that carry signal. On a cold start
@@ -808,6 +895,11 @@ class ConfigurableRecommender(RecommenderSystem):
                 # Not part of the score: the same belief without the
                 # exploration bonus, for the welfare layer.
                 "taste_estimate": taste_estimate,
+                # Not part of the score either: the venue's quality and
+                # popularity as the agents' activity benefit measures them
+                # (params.ACTIVITY_BENEFIT), for the welfare layer's V-hat.
+                "venue_quality": self._quality(place),
+                "venue_popularity": share_by_id.get(place.place_id, 0.0),
             }
             base = (
                 self._random_score(user.user_id, place.place_id)

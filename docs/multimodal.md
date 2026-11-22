@@ -151,7 +151,8 @@ location"). The accept-or-decline comparison with a recommendation uses the
 same price, as the paper requires, and the price is exactly what the welfare
 metric later charges the realised trip (`activity − gen_cost / 8`). It remains
 the ex-ante view: free-flow roads, whereas the trip is charged under the
-congestion it meets. The agent's trip-burden multiplier scales the cost.
+congestion it meets. Nothing else scales it: the agent's former trip-burden multiplier
+was removed (2026-11-16), so the agent plans on the cost it is charged.
 
 **Two alternatives were tried and rejected on measurement:**
 

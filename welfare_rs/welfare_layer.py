@@ -22,6 +22,7 @@ from .recommender_systems import (
     LeisureRSOrchestrator,
     Recommendation,
     UserContext,
+    venue_quality,
 )
 from .utils import haversine_km
 
@@ -37,7 +38,6 @@ class ContinuousFeedback:
         place_id: Place that was visited.
         source: Recommender source name.
         satisfaction: Continuous satisfaction score in [-1, 1].
-        realized_travel_cost: Actual travel cost experienced (generalized cost).
         activity_utility: Realized activity utility.
         travel_utility: Realized travel utility (negative = costly).
         net_utility: satisfaction proxy = activity_utility + travel_utility.
@@ -50,7 +50,6 @@ class ContinuousFeedback:
     place_id: str
     source: str
     satisfaction: float  # [-1, 1]
-    realized_travel_cost: float  # generalized cost in $-equivalent
     activity_utility: float
     travel_utility: float
     net_utility: float
@@ -86,10 +85,6 @@ def compute_continuous_feedback(
     satisfaction = (2.0 * p_like - 1.0) * min(2.0, max(0.2, feedback_sensitivity))
     satisfaction = max(-1.0, min(1.0, satisfaction))
 
-    # Generalized travel cost: time cost + monetary cost
-    # (travel_utility is already negative for costly trips)
-    realized_travel_cost = trip.cost + (trip.travel_time_min / 60.0) * 15.0  # $15/hr default VOT
-
     net_utility = trip.activity_utility + trip.travel_utility
 
     return ContinuousFeedback(
@@ -97,7 +92,6 @@ def compute_continuous_feedback(
         place_id=trip.recommended_place_id,
         source=trip.recommendation_source,
         satisfaction=satisfaction,
-        realized_travel_cost=realized_travel_cost,
         activity_utility=trip.activity_utility,
         travel_utility=trip.travel_utility,
         net_utility=net_utility,
@@ -125,8 +119,7 @@ class TravelCostEstimator:
     - κ̂: the mode's money cost over that distance (the metro's metered fare
       for a taxi, at the full fare);
     - v̂: the user's value of time, learned from feedback (below);
-    - the time/cost weights and the trip-burden multiplier: 1, the population
-      mean.
+    - the agent's time and cost weights: 1, the population mean.
 
     Value of time is learned from travel, never from the like: by Bayesian
     linear regression of the platform's prediction errors on its own
@@ -373,25 +366,35 @@ def compute_regret(u_hat: float, candidate_u_hats: Sequence[float]) -> float:
 def estimate_activity_utility(rec: Recommendation, leisure_subtype: str) -> float:
     """V̂^act: the agent's activity benefit, as the platform can estimate it.
 
-    The agent is credited ``subtype base + motivation terms + taste bonus``
-    (Simulation.realised_activity_utility). The platform uses the same formula:
+    The agent is credited ``V = pref * type + quality * Q + popularity * P +
+    match * M`` (Simulation.activity_benefit, params.ACTIVITY_BENEFIT; paper
+    Eq. 2). The platform uses the same formula with what it can know:
 
-    - the subtype's base benefit is a public parameter;
-    - the motivation terms are private to the agent and identical for every
-      venue of a subtype, so they are left out — they cancel in the regret,
-      and leave PUP's level slightly conservative;
-    - the taste bonus is ``match_bonus`` times the recommender's estimate of
-      how much the agent will like the venue, in [0, 1] (0.5 when it has
+    - the subtype's base benefit is a public parameter, and the agent's own
+      weight on it is private, so the platform uses the population mean, 1.
+      That weight is the same for every venue of a subtype, so it cancels in
+      the regret;
+    - the venue's quality Q and popularity P are the platform's own displayed
+      rating and footfall share, exactly the numbers the agent is credited
+      with (``venue_quality`` and ``venue_popularity``, from the published
+      PlaceDynamics state), and their weights are the same for every agent;
+    - the interest match is ``match_bonus`` times the recommender's estimate
+      of how much the agent will like the venue, in [0, 1] (0.5 when it has
       learned nothing): ``taste_estimate``, its personalization belief without
       the exploration bonus, or the personalization component for a
       recommender that does not report one.
 
-    The ranking score is deliberately not used: rating and popularity are not
-    part of the agent's utility, and proximity already enters through Ĉ.
+    The ranking score itself is not used: it mixes in proximity, which
+    already enters through Ĉ, and relevance, which is not in V.
     """
+    ab = params.ACTIVITY_BENEFIT
+    comps = rec.components
     base = params.LEISURE_SEGMENTS.get(leisure_subtype, {}).get("activity_utility", 0.0)
-    fit = rec.components.get("taste_estimate", rec.components.get("personalization", 0.5))
-    return base + params.TASTE_PARAMS["match_bonus"] * fit
+    quality = comps["venue_quality"] if "venue_quality" in comps else venue_quality(rec.place.rating)
+    popularity = comps.get("venue_popularity", 0.0)
+    fit = comps.get("taste_estimate", comps.get("personalization", 0.5))
+    return (base + ab["quality"] * quality + ab["popularity"] * popularity
+            + params.TASTE_PARAMS["match_bonus"] * fit)
 
 
 # ── Welfare-aware orchestrator ───────────────────────────────────────────────

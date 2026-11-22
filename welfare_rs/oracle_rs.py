@@ -10,14 +10,18 @@ condition provides an upper bound on achievable welfare."
 
 Mapped onto this model, for the subtype the agent has already chosen:
 
-``V_ik``  :meth:`Simulation.realised_activity_utility` — the benefit the trip
-          is credited with on arrival, latent taste match included. The other
-          recommenders cannot observe the taste term; the oracle reads it.
+``V_ik``  :meth:`Simulation.activity_benefit` — the benefit the trip is
+          credited with on arrival (paper Eq. 2: type, quality, popularity and
+          interest match), latent taste match and the agent's own type weight
+          included. The other recommenders cannot observe those; the oracle
+          reads them.
 ``C_ik``  :meth:`Agent._price_trip` — the agent's own expected cost of
-          getting there: time x its value of time + money, each mode weighted
-          by the probability this agent takes it under its own decision rule,
-          scaled by its trip-burden sensitivity. The same cost model the agent
-          ranks its own options with and prices eta's dC with.
+          getting there (paper Eq. 3): time x its value of time x its time
+          weight + money x its cost weight, each mode weighted by the
+          probability this agent takes it under its own decision rule. The
+          same cost model the agent ranks its own options with and prices
+          eta's dC with, and the generalised cost the welfare metric charges
+          the realised trip, so the oracle optimises what the run is scored on.
 
 Like the paper's oracle it ranks on the ex-ante view: free-flow roads and the
 expected mode mix, not the congestion the trip will meet or the mode actually
@@ -69,7 +73,7 @@ class OracleRecommender(RecommenderSystem):
         cost = agent._price_trip(self.env, user.location, place.location, leisure_subtype)
         if cost is None:
             return None
-        value = self.env.realised_activity_utility(agent, leisure_subtype, place.place_id)
+        value = self.env.activity_benefit(agent, leisure_subtype, place.place_id)
         return value - cost, value, cost
 
     def recommend(

@@ -5,13 +5,13 @@ import type {
   BBox,
   CitiesResponse,
   CreateRunResponse,
+  DayPayload,
   Poi,
   ProgressEvent,
   RunConfig,
   RunMeta,
   RunSummary,
   StoredStudy,
-  TimelineResponse,
   TripGeometry,
 } from "./types";
 
@@ -21,8 +21,8 @@ function bboxParam(bbox?: BBox): string {
   return bbox ? `&bbox=${bbox.join(",")}` : "";
 }
 
-async function getJSON<T>(url: string): Promise<T> {
-  const res = await fetch(url);
+async function getJSON<T>(url: string, signal?: AbortSignal): Promise<T> {
+  const res = await fetch(url, { signal });
   if (!res.ok) throw new Error(`${res.status} ${res.statusText} for ${url}`);
   return res.json() as Promise<T>;
 }
@@ -119,17 +119,21 @@ function conditionParam(condition?: string): string {
   return condition == null ? "" : `&condition=${encodeURIComponent(condition)}`;
 }
 
-export function getTimeline(
+/**
+ * One simulated day of map data, metro-wide. The server marks it revalidate-
+ * only (ETag), so a day fetched before comes back from the browser's HTTP cache
+ * as a 304 instead of being downloaded again.
+ */
+export function getDay(
   runId: string,
-  t0: number,
-  t1: number,
-  bbox?: BBox,
+  day: number,
   seed?: number,
-  condition?: string
-): Promise<TimelineResponse> {
-  return getJSON<TimelineResponse>(
-    `${API}/runs/${runId}/timeline?t0=${t0}&t1=${t1}` +
-      `${bboxParam(bbox)}${seedParam(seed)}${conditionParam(condition)}`
+  condition?: string,
+  signal?: AbortSignal
+): Promise<DayPayload> {
+  return getJSON<DayPayload>(
+    `${API}/runs/${runId}/day/${day}?_=1${seedParam(seed)}${conditionParam(condition)}`,
+    signal
   );
 }
 
@@ -145,9 +149,15 @@ export function getTripGeometry(
   );
 }
 
-export async function getPois(runId: string, bbox?: BBox, seed?: number): Promise<Poi[]> {
+export async function getPois(
+  runId: string,
+  bbox?: BBox,
+  seed?: number,
+  signal?: AbortSignal
+): Promise<Poi[]> {
   const data = await getJSON<{ pois: Poi[] }>(
-    `${API}/runs/${runId}/pois?limit=4000${bboxParam(bbox)}${seedParam(seed)}`
+    `${API}/runs/${runId}/pois?limit=4000${bboxParam(bbox)}${seedParam(seed)}`,
+    signal
   );
   return data.pois;
 }

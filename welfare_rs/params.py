@@ -42,9 +42,10 @@ SIMPLIFICATION_TOGGLES: dict = {
     # OFF: the MTTC motivation mixture is what makes the agents MTTC agents
     # rather than pure derived demand, and the paper's behavioural-theory claim
     # rests on it. With this on, every agent held derived=1.0 and the other
-    # three motivations at exactly 0.0, so the four sites that read them
-    # (Agent._tpb_intention, the participation boost, the activity benefit and
-    # the feedback score) were all multiplying by zero.
+    # three motivations at exactly 0.0, so the sites that read them
+    # (Agent._tpb_intention, the participation boost and the travel utility
+    # of a mode) were all multiplying by zero. The activity benefit does not
+    # read them: see ACTIVITY_BENEFIT.
     "DERIVED_DEMAND_ONLY": False,
 }
 
@@ -629,8 +630,50 @@ UTILITY_WEIGHTS: dict = {
     "escape_cap": 1.5,
     "green_norm_boost": 1.25,
     "emissions_divisor": 1000.0,
-    "activity_intrinsic_coeff": 0.30,
-    "activity_escape_coeff": 0.15,
+}
+
+# ── Activity benefit ─────────────────────────────────────────────────────────
+#
+# Ugurel & Yabe (2026) Eq. 2: V_ik = beta_i . x_k, with x_k the venue's type,
+# quality, popularity and interest match (Simulation.activity_benefit):
+#
+#   V_ik = pref_i,s * T_s + quality * Q_k + popularity * P_k + match * M_ik
+#
+#   T_s   the subtype's base benefit, LEISURE_SEGMENTS[s]["activity_utility"],
+#         weighted by the agent's own preference for the subtype
+#         (Agent.leisure_preferences, 0.7-1.3);
+#   Q_k   the venue's rating as the platforms show it (PlaceDynamics.rating:
+#         the base rating moved by likes and dislikes), scaled so that the
+#         catalog's rating range (CATALOG_PARAMS["rating_range"]) maps to 0-1.
+#         Linear in stars and not clipped, so a venue disliked below the
+#         catalog's lowest base rating goes below 0;
+#   P_k   the venue's footfall relative to the busiest venue of its subtype
+#         (PlaceDynamics.popularity), 0-1, and 0 for every venue until
+#         someone has been somewhere. There is no prior: no real popularity
+#         data exists for these venues;
+#   M_ik  how well the venue's taste tags fit the agent's latent tastes
+#         (tastes.taste_fit: 1 exact, similarity_close / similarity_related
+#         for a similar tag, 0 otherwise).
+#
+# Q_k and P_k are the values published at the start of the day
+# (PlaceDynamics.publish), the same numbers the recommenders rank with, so the
+# benefit an agent plans with is the benefit it is credited with that day.
+# Nothing else enters V: no motivation, attitude or personality term.
+#
+# The weights are the same for every agent. Their sizes come from the
+# trade-offs in Davis, Dingel, Monras & Morales (2019, JPE 127(4), Table 2), a
+# restaurant choice model on NYC Yelp data that estimates travel time, rating
+# and cuisine together: one star is worth about 0.34 log-odds, a group's
+# preferred cuisine about 0.5-0.9, against about -1.3 per log travel time. So a
+# star is worth travelling ~30% longer and a taste match ~60% longer. Against a
+# leisure trip cost of roughly 0.5 utility that is ~0.10 per star (0.20 over
+# the catalog's 2.1-star range) and ~0.2 for a match. Popularity has no
+# comparable estimate; Cai, Chen & Fang (2009, AER 99(3)) find a "most
+# popular" label raises demand 13-20%, a third to a half of a star's effect.
+# The match weight is TASTE_PARAMS["match_bonus"].
+ACTIVITY_BENEFIT: dict = {
+    "quality": 0.20,
+    "popularity": 0.10,
 }
 
 LEISURE_MODE_TASTE_SHIFTS: dict = {
@@ -693,28 +736,11 @@ PARTICIPATION_PARAMS: dict = {
     "p_participate_max": 0.95,
     "min_net_utility": -0.15,
     # (expected_trip_disutility_per_km, the flat 0.12/km a venue used to be
-    # priced at, is gone: venues are priced by the mode-choice logsum — see
-    # Agent._price_trip.)
-    "outdoor_walk_tol_discount": 0.92,
-    "outdoor_walk_tol_threshold": 30,
-    "activity_intrinsic_coeff": 0.35,
-    "activity_escape_coeff": 0.20,
-    "activity_travel_affinity_coeff": 0.15,
-    "activity_pref_coeff": 0.25,
-    "primary_interest_bonus": 0.12,
-    "time_window_bonuses": {
-        "weekday evening": {"in_range": 0.08, "out_range": -0.03, "range": (17, 22)},
-        "weekend afternoon": {"in_range": 0.05, "out_range": -0.02, "range": (12, 18)},
-        "weekend morning": {"in_range": 0.04, "out_range": -0.02, "range": (8, 13)},
-    },
+    # priced at, is gone: venues are priced by the agent's expected
+    # generalised cost — see Agent._price_trip. The subtype's benefit is
+    # Simulation.activity_benefit, ACTIVITY_BENEFIT above.)
     "net_utility_noise": (-0.05, 0.05),
     "softmax_temperature": 2.5,
-    "interest_map": {
-        "food": {"food_takeout", "food_dine_in", "cafe_friend"},
-        "nature": {"park", "workout_or_run"},
-        "nightlife": {"live_music", "food_dine_in"},
-        "cultural": {"museum", "cafe_friend"},
-    },
 }
 
 # ── Feedback / RS learning ───────────────────────────────────────────────────
@@ -722,12 +748,12 @@ PARTICIPATION_PARAMS: dict = {
 FEEDBACK_PARAMS: dict = {
     # Like/dislike = sigmoid(sigmoid_scale * score), with score led by
     # surprise_weight * (the venue's activity benefit - the agent's usual for
-    # that subtype); see Agent.evaluate_recommendation_feedback. Only the taste
-    # match (TASTE_PARAMS["match_bonus"], 0.15) varies by venue, so at 12 a
-    # match is liked about 47 points more often than a miss (measured on NYC:
-    # 18 points at 4, 34 at 8), with the overall like rate still about 50%.
+    # that subtype); see Agent.evaluate_recommendation_feedback. The venue's
+    # quality, popularity and taste match vary by venue (ACTIVITY_BENEFIT).
     # Not estimated from data: the survey has no rating question. 12 rather
-    # than 4 so that taste is discoverable within a study's run length.
+    # than 4 so that taste is discoverable within a study's run length (set
+    # when only a 0.15 taste match varied by venue: a match was then liked
+    # about 47 points more often than a miss, measured on NYC).
     "surprise_weight": 12.0,
     # Weight of the newest outing in the running average of the usual outing
     # (exponential smoothing), as for the agents' other reference points
@@ -776,12 +802,12 @@ CATALOG_PARAMS: dict = {
 # rather than a lookup.
 
 TASTE_PARAMS: dict = {
-    # Extra activity utility when the visited POI matches a taste in its family.
-    # Sized against LEISURE_SEGMENTS' activity_utility (0.35-0.70), so a match is
-    # worth roughly a quarter of a typical outing's benefit: enough to move
-    # feedback and welfare, not enough to swamp the travel-cost trade-off that
-    # the spatial metrics measure.
-    "match_bonus": 0.15,
+    # The interest-match weight of the activity benefit (ACTIVITY_BENEFIT):
+    # extra benefit when the visited POI matches a taste in its family. 0.20
+    # from the cuisine-against-travel-time trade-off in Davis et al. (2019);
+    # about a third of a typical outing's base benefit (LEISURE_SEGMENTS,
+    # 0.35-0.70).
+    "match_bonus": 0.20,
     # Share of match_bonus a venue earns when its tag is similar to the agent's
     # taste rather than equal to it (welfare_rs.tastes.TASTE_SIMILARITY):
     # "close" pairs are substitutes (italian-pizza), "related" pairs share a
@@ -865,13 +891,14 @@ AGENT_DEFAULTS: dict = {
     # Satisficing
     "satisficing_base_range": (6.0, 16.0),
     "satisficing_income_divisor": 100000,
-    # Value of time. income / vot_hours_per_year is an hourly wage equivalent;
-    # VOT is a fraction of it. Small (2012) puts the value of travel time
+    # Value of time. income / vot_hours_per_year is an hourly wage equivalent
+    # (2,080 work hours a year, Ugurel & Yabe 2026 Appendix C.2); VOT is a
+    # fraction of it. Small (2012) puts the value of travel time
     # savings at roughly half the wage rate, which is the employed share here.
     # Non-earners take half again: the survey reports HOUSEHOLD income, so the
     # wage equivalent is not theirs to begin with.
     "vot_floor": 5,
-    "vot_hours_per_year": 2000,
+    "vot_hours_per_year": 2080,
     "vot_wage_share_employed": 0.50,
     "vot_wage_share_non_earner": 0.25,
     # Work schedule
@@ -1007,28 +1034,6 @@ SURVEY_BEHAVIOR_PARAMS: dict = {
         "car_risk": 0.12,
         "car_green": 0.22,
     },
-    "subtype_utility_shift": {
-        "social_subtypes": {"cafe_friend", "food_dine_in", "live_music"},
-        "exploration_subtypes": {"museum", "live_music", "park"},
-        "planned_subtypes": {"museum", "food_dine_in"},
-        "spontaneous_subtypes": {"food_takeout", "park", "workout_or_run"},
-        "outdoor_subtypes": {"park", "workout_or_run"},
-        "trend_subtypes": {"food_dine_in", "live_music", "cafe_friend"},
-        "social_bonus": 0.18,
-        "exploration_bonus": 0.20,
-        "planned_bonus": 0.12,
-        "spontaneous_bonus": 0.12,
-        "outdoor_risk_penalty": 0.22,
-        "trend_bonus": 0.14,
-    },
-    "trip_disutility_multiplier": {
-        "risk_aversion": 0.35,
-        "budget_sensitivity": 0.25,
-        "variety_seeking": 0.20,
-        "platform_affinity": 0.10,
-        "min": 0.65,
-        "max": 1.45,
-    },
     "feedback_shift": {
         "trust_platforms": 0.16,
         "feedback_loop_strength": 0.12,
@@ -1111,13 +1116,11 @@ PERSONA_MAPPING: dict = {
         "transit_access": "medium",
         "mobility_needs": "none",
         "walk_tolerance_min": 15,
-        # One broad window for everyone. LEISURE_SEGMENTS place most outings in
-        # the evening, so the weekday-evening band is the least distorting
-        # constant; PARTICIPATION_PARAMS.time_window_bonuses still applies it.
+        # One window for everyone; carried on the agent, read by no decision
+        # rule (the activity benefit has no time-window term).
         "time_window": "weekday evening",
         "risk_salience": "low",
-        # "" matches no key in PARTICIPATION_PARAMS.interest_map, so no subtype
-        # receives the primary-interest bonus.
+        # Carried only; the activity benefit has no primary-interest term.
         "primary_interest": "",
     },
     # Persona columns copied onto Agent.characteristics for reporting and
@@ -1246,25 +1249,28 @@ SIM_DEFAULTS: dict = {
     "reference_point_smoothing": 0.2,   # alpha in exponential smoothing
 }
 
-# Default welfare-gate thresholds: the optima of the gating threshold study
-# (gating_study/, 2026-10-25: Personalized at proximity 0.115, common random
-# numbers, learned PUP sigma, RM regret from the catalog's best venue, a
-# 10-venue shortlist, value of time learned by regression on travel time;
-# 8 metros x 2,000 agents x 30 days x 5 seeds).
-# Mean eval-day utility: No RS 0.156, Standard 0.224, Oracle 0.376. PUP rises
-# with alpha to 0.277 at alpha 0.8 (9.5% abstention), then falls (0.9: 0.264,
-# 23%; 1.0: always abstains). RM rises from 0.230 at epsilon 0 (62% abstention)
-# to 0.310 at p60 (epsilon 0.0825, 5.4% abstention; p50 0.309, a tie) and
-# falls to 0.273 at p90. Both beat Standard in 40 of 40 (metro, seed) pairs.
+# Default welfare-gate thresholds: the optima of the gating threshold study,
+# re-run on 2026-11-19 after the activity benefit became paper Eq. 2
+# (ACTIVITY_BENEFIT) and Personalized proximity went to 0.16: the notebook's
+# own code at 8 metros x 2,000 agents x 30 days x 2 seeds
+# (gating_study/results_small_prox0.16_2026-11-19; the full 5-seed sweep at
+# proximity 0.115 is in gating_study/results_2026-11-17_prox0.115).
+# Mean eval-day utility: No RS 0.281, Standard 0.326, Oracle 0.488. PUP is flat
+# near the top: alpha 0.6 0.372, 0.7 0.376, 0.8 0.379 (4.7% abstention), 0.9
+# 0.383 (10.4%; +0.0033 +/- 0.0015 over 0.8 paired, 11 of 16 pairs). RM:
+# epsilon 0 (p0-p40) 0.408, p50 0.410, p60 0.415 (epsilon 0.0407, 4.6%
+# abstention; beats p50 in 14/16 and p75 in 16/16 pairs), p75 0.406, p90
+# 0.378. No RS < Standard < PUP < RM < Oracle in 15 of 16 (metro, seed)
+# pairs; the 16th (Houston seed 1) has Standard = No RS (0.2502 vs 0.2504).
 WELFARE_GATE_DEFAULTS: dict = {
-    "pup_alpha": 0.8,
-    "rm_epsilon": 0.0825,
+    "pup_alpha": 0.9,
+    "rm_epsilon": 0.0407,
     # PUP's sigma_i (TravelCostEstimator.get_user_uncertainty): the prior sigma_0
     # is the RMSE of the platform's utility estimate U - U_hat over Standard
-    # RS's accepted recommendations (gating_study phase 1, 2026-10-25: 775,459
-    # recommendations); the strength is how many pseudo-observations it counts
-    # for, as the RS user model's prior_strength.
-    "pup_sigma_prior": 0.3641,
+    # RS's accepted recommendations (the 2026-11-19 study above: Standard at
+    # proximity 0.16, 16 runs); the strength is how many pseudo-observations it
+    # counts for, as the RS user model's prior_strength.
+    "pup_sigma_prior": 0.3947,
     "pup_sigma_prior_strength": 2.0,
     # The platform's value of time v_hat (TravelCostEstimator), learned per
     # user by Bayesian linear regression of its prediction errors on its own

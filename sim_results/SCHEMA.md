@@ -4,10 +4,15 @@
 
 | zip | saved | agents | days | seeds | conditions |
 |---|---|---|---|---|---|
+| `main_study_2026-11-22.zip` | 2026-11-20 to 2026-11-22 | 2,000 | 100 | 42–46 | 6 |
 | `main_study_recent_2026-10-28.zip` | 2026-10-26 to 2026-10-28 | 2,000 | 100 | 42–46 | 6 |
 | `main_study_previous_2026-10-14.zip` | 2026-10-13 to 2026-10-14 | 2,500 | 60 | 42–46 | 5 (no PUP+RM) |
 
-Conditions: `No RS`, `Oracle`, `Personalized`, `Personalized + PUP`, `Personalized + RM`, `Personalized + PUP+RM` (recent only).
+Conditions: `No RS`, `Oracle`, `Personalized`, `Personalized + PUP`, `Personalized + RM`, `Personalized + PUP+RM` (PUP+RM in the 2026-11-22 and 2026-10-28 zips only).
+
+**`main_study_2026-11-22.zip` is the current main result.** It uses the paper's Eq. 2 activity benefit (V = type + 0.20 quality + 0.10 popularity + 0.20 taste match), Personalized proximity weight 0.16, PUP α = 0.9, RM ε = 0.0407, PUP σ0 = 0.3947. The 2026-10-28 zip used the older benefit model and different gate settings, so its numbers are not comparable.
+
+Below, "recent" means the 2026-11-22 and 2026-10-28 zips; "previous" means the 2026-10-14 zip.
 
 Each zip contains one folder per city (`chicago, dc, houston, la, miami, nyc, seattle, sf_bay`), and each folder contains three files:
 

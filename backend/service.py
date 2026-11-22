@@ -35,7 +35,6 @@ the **last (evaluation) day's** leisure trips per run, then aggregated across se
 from __future__ import annotations
 
 import calendar
-import functools
 import gzip
 import ctypes
 import gc
@@ -410,9 +409,11 @@ GOVERNOR = ResourceGovernor(MAX_WORKERS, MEMORY_BUDGET_GB, MAX_ORACLE_TASKS,
 # ── Simulation checkpoints ───────────────────────────────────────────────────
 #
 # Every simulation saves its own result as soon as it finishes, in two files
-# under TASK_RESULT_DIR/<run id>/: the map data (by far the largest part, ~0.2 GB
-# pickled for 2,500 agents x 60 days) and everything else. The web process only
-# ever loads the second: the map data is read from disk when a map is opened.
+# under TASK_RESULT_DIR/<run id>/: the map data (by far the largest part) as a
+# day store (viz.write_day_store, ``.viz.zip``), and everything else. The web
+# process only ever loads the second: the map reads one day of the first at a
+# time. Studies saved before day stores existed have a ``.viz.pkl`` instead,
+# which is converted on first use (see ensure_day_store).
 # A study that dies part-way loses only the simulations still running, since
 # resubmitting the same config (same run id) reloads the finished ones.
 
@@ -438,10 +439,12 @@ def _save_task_result(checkpoint: str, res: dict) -> dict:
     The map data is written first, so the results file existing means both do.
     """
     os.makedirs(os.path.dirname(checkpoint), exist_ok=True)
-    _write_atomic(checkpoint + ".viz.pkl", res["viz"])
+    span = res["viz"]["time_span"]
+    viz.write_day_store(checkpoint + ".viz.zip", res["viz"]["merged"], span,
+                        res["condition"], res["seed"])
     light = {k: v for k, v in res.items() if k != "viz"}
-    light["time_span"] = res["viz"]["time_span"]
-    light["viz_file"] = checkpoint + ".viz.pkl"
+    light["time_span"] = span
+    light["viz_file"] = checkpoint + ".viz.zip"
     _write_atomic(checkpoint + ".pkl", light)
     return light
 
@@ -455,14 +458,52 @@ def _load_task_result(checkpoint: str, seed: int, condition: str) -> Optional[di
     return res if (res["seed"], res["condition"]) == (seed, condition) else None
 
 
-@functools.lru_cache(maxsize=4)
-def _load_seed_viz(path: str, seed: int) -> "SeedViz":
-    """One simulation's map data, read from its checkpoint (the few most
-    recently viewed are kept)."""
-    with open(path, "rb") as fh:
-        data = pickle.load(fh)
-    return SeedViz(seed=seed, merged={int(k): v for k, v in data["merged"].items()},
-                   trip_index=data["trip_index"], time_span=data["time_span"])
+def day_store_path(viz_file: str) -> str:
+    """The day store for a checkpoint's map data, whichever format it names."""
+    for ext in (".viz.zip", ".viz.pkl"):
+        if viz_file.endswith(ext):
+            return viz_file[: -len(ext)] + ".viz.zip"
+    raise ValueError(f"not a map-data file: {viz_file}")
+
+
+def _has_map_data(checkpoint: str) -> bool:
+    return any(os.path.exists(checkpoint + ext) for ext in (".viz.zip", ".viz.pkl"))
+
+
+# Converting a legacy pickle loads the whole run (~9 s, ~1.5 GB for 2,000 agents
+# x 100 days), so it runs in a spawned process: unpickling holds the GIL, and in
+# this process it would stall every other request for that long. One lock per
+# store means concurrent requests for it wait for one conversion; the semaphore
+# bounds how many run at once.
+_convert_locks: Dict[str, threading.Lock] = {}
+_convert_locks_guard = threading.Lock()
+_convert_slots = threading.BoundedSemaphore(4)
+
+
+def ensure_day_store(viz_file: str, condition: str, seed: int) -> str:
+    """Path of the day store for ``viz_file``, converting a legacy pickle first
+    if that is all there is. Raises FileNotFoundError when neither exists."""
+    path = day_store_path(viz_file)
+    if os.path.exists(path):
+        return path
+    with _convert_locks_guard:
+        lock = _convert_locks.setdefault(path, threading.Lock())
+    with lock:
+        if os.path.exists(path):  # another request converted it while we waited
+            return path
+        legacy = path[: -len(".viz.zip")] + ".viz.pkl"
+        if not os.path.exists(legacy):
+            raise FileNotFoundError(path)
+        with _convert_slots:
+            proc = mp.get_context("spawn").Process(
+                target=viz.convert_legacy_store, args=(legacy, path, condition, int(seed)),
+                daemon=True)
+            proc.start()
+            proc.join()
+        if proc.exitcode != 0 or not os.path.exists(path):
+            raise RuntimeError(f"converting {legacy} failed (exit code {proc.exitcode})")
+        print(f"map data converted to a day store: {path}", flush=True)
+        return path
 
 
 # ── Simulation hosts ─────────────────────────────────────────────────────────
@@ -775,22 +816,34 @@ class RunConfig:
             "vot_regression_2026-10-25",
             tuple(params.WELFARE_GATE_DEFAULTS[k] for k in (
                 "vot_prior_mean", "vot_prior_sd", "vot_noise_sd", "vot_bounds")),
+            # The activity benefit is the paper's Eq. 2 (type, quality,
+            # popularity, interest match), agents plan on the cost they are
+            # charged, and the value of time uses 2,080 hours (2026-11-16).
+            # Every arm's results changed; earlier studies keep their own ids
+            # and stay in Storage.
+            "activity_benefit_2026-11-16",
+            tuple(sorted(params.ACTIVITY_BENEFIT.items())),
+            params.TASTE_PARAMS["match_bonus"],
         )
         return hashlib.sha1(repr(key).encode()).hexdigest()[:16]
 
 
 @dataclass
-class SeedViz:
-    """One condition's geometry at one seed — what the map plays back.
+class MapSource:
+    """Where one condition's map data at one seed lives — what the map plays back.
 
-    POIs are deliberately *not* held here. The catalog varies with the seed (in
+    POIs are deliberately *not* part of it. The catalog varies with the seed (in
     synthetic mode) but never with which recommender ran, so it lives once per
     seed on the Run rather than being duplicated across every condition.
     """
+    condition: str
     seed: int
-    merged: Dict[int, dict]
-    trip_index: Dict[str, dict]
+    viz_file: str
     time_span: int
+
+    def store(self) -> str:
+        """The day store's path (converted from a legacy pickle on first use)."""
+        return ensure_day_store(self.viz_file, self.condition, self.seed)
 
 
 @dataclass
@@ -866,19 +919,40 @@ class Run:
     def has_condition(self, condition: Optional[str]) -> bool:
         return condition in self.viz_files
 
-    def viz(self, condition: Optional[str], seed: Optional[int]) -> Optional[SeedViz]:
-        """Geometry for (condition, seed), read from its checkpoint; unknown
-        values fall back to defaults."""
-        by_seed = self.viz_files.get(condition) if condition is not None else None
-        if by_seed is None:
-            by_seed = self.viz_files.get(self.default_condition())
+    def viz(self, condition: Optional[str], seed: Optional[int]) -> Optional[MapSource]:
+        """Map data for (condition, seed); unknown values fall back to defaults."""
+        if condition is None or condition not in self.viz_files:
+            condition = self.default_condition()
+        by_seed = self.viz_files.get(condition)
         if not by_seed:
             return None
         if seed is None or int(seed) not in by_seed:
             seed = self.seeds[0] if self.seeds else None
         if seed is None or int(seed) not in by_seed:
             return None
-        return _load_seed_viz(by_seed[int(seed)], int(seed))
+        seed = int(seed)
+        return MapSource(condition=condition, seed=seed, viz_file=by_seed[seed],
+                         time_span=int(self.time_spans.get(condition, {}).get(seed, 0)))
+
+    def warm_map_data(self) -> None:
+        """Make every (condition, seed) of this study ready to play, the one
+        the map opens on first, so no view ever waits on a conversion. Only
+        legacy studies have anything to do; it runs in the background."""
+        first = self.viz(None, None)
+        order = [(first.condition, first.seed)] if first else []
+        order += [(c, s) for c in self.conditions for s in self.seeds
+                  if (c, s) not in order]
+        for i, (c, s) in enumerate(order):
+            src = self.viz(c, s)
+            if src is None or src.condition != c or src.seed != s:
+                continue
+            try:
+                path = src.store()
+                if i == 0:  # pull the opening day into the OS page cache
+                    viz.read_day_gz(path, 0)
+            except Exception as exc:  # the map converts on demand; just report
+                print(f"study {self.run_id}: map data for {c} seed {s} "
+                      f"not prepared: {exc!r}", flush=True)
 
     def pois_for(self, seed: Optional[int]) -> List[dict]:
         """The POI catalog for a seed (identical across conditions)."""
@@ -1231,7 +1305,6 @@ def _simulate(cfg: dict, seed: int, condition: str, cancel_event=None,
         "agent_segments": _agent_segments(sim),
         "viz": {
             "merged": merged,
-            "trip_index": viz.build_trip_index(merged),
             "time_span": viz.time_span(merged),
         },
     }
@@ -1365,8 +1438,8 @@ def _read_study_record(path: str) -> dict:
     else:
         missing = [
             (s, c) for s in seeds for c in conditions
-            if not all(os.path.exists(_task_checkpoint(run_id, s, c) + ext)
-                       for ext in (".pkl", ".viz.pkl"))
+            if not (os.path.exists(_task_checkpoint(run_id, s, c) + ".pkl")
+                    and _has_map_data(_task_checkpoint(run_id, s, c)))
         ]
         if missing:
             reason = f"{len(missing)} of {len(seeds) * len(conditions)} simulation checkpoints are missing"
@@ -1720,6 +1793,8 @@ class RunManager:
             run.created_at = job.created_at
             # A reopened study was only read from disk; its run time is unknown.
             run.duration_sec = None if job.reopened else time.time() - job.created_at
+            threading.Thread(target=run.warm_map_data, name=f"warm-{run_id}",
+                             daemon=True).start()
             with self._lock:
                 self._runs[run_id] = run
                 self._access[run_id] = time.time()

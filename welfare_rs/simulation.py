@@ -208,6 +208,9 @@ class Simulation:
         # sample_poi's reachable places and cumulative draw weights, per
         # (subtype, origin, reach). See sample_poi for why this is safe.
         self._venue_draws = {}
+        # Per subtype, each venue's quality + popularity benefit for the day
+        # (see _venue_benefits); cleared when the day's state is published.
+        self._venue_benefit_tables = {}
 
         # Read by mode utility, which the planner now calls (the logsum), so it
         # has to exist before agents plan day 0.
@@ -346,13 +349,12 @@ class Simulation:
         return self.context.get("community_mode_bias", {}).get(mode, 0.0)
 
     def taste_bonus(self, agent, place_id):
-        """Extra activity utility when ``place_id`` matches the agent's taste.
+        """The interest-match term of the activity benefit: ``match_bonus``
+        times how well ``place_id`` fits the agent's latent tastes.
 
         This is the ground truth the recommenders do not observe. It is what
-        makes "which POI" a question a recommender can be right or wrong about:
-        without it every candidate of a subtype yields the same activity
-        utility to a given agent, and the only thing a recommendation can
-        change is how far the agent travels.
+        makes "which POI" a question about THIS agent that a recommender can be
+        right or wrong about: quality and popularity are the same for everyone.
         """
         if not place_id:
             return 0.0
@@ -378,23 +380,56 @@ class Simulation:
             return False
         return tastes.taste_match(agent_tastes, place.taste_tags)
 
-    def realised_activity_utility(self, agent, subtype, place_id):
-        """The activity benefit V a leisure trip is credited with on arrival.
+    def _venue_benefits(self, subtype):
+        """``place_id -> quality * Q_k + popularity * P_k`` for the venues of
+        ``subtype``: the part of the activity benefit that is the same for
+        every agent (params.ACTIVITY_BENEFIT).
 
-        Subtype base, intrinsic and escape motivation, and the realised taste
-        match at the venue actually reached. This is the V of the welfare
-        metric (``leisure_net_utility``) and of the like/dislike the platform
-        learns from; the Oracle recommender ranks with it too, so what the
-        oracle optimises and what the run is scored on cannot drift apart.
+        Q_k and P_k are read from the state :class:`PlaceDynamics` published at
+        the start of the day, which is also what the recommenders rank with.
+        Built once per subtype per day (:meth:`_plan_agents_for_day` clears it
+        after publishing), so the benefit an agent plans with in the morning
+        is the benefit the trip is credited with in the evening.
         """
-        uw = params.UTILITY_WEIGHTS
+        table = self._venue_benefit_tables.get(subtype)
+        if table is None:
+            ab = params.ACTIVITY_BENEFIT
+            places = self._pois_by_subtype.get(subtype) or []
+            dyn = self.place_dynamics
+            shares = dyn.popularity_shares(places)
+            if shares is None:
+                shares = [0.0] * len(places)
+            table = self._venue_benefit_tables[subtype] = {
+                p.place_id: ab["quality"] * dyn.quality(p) + ab["popularity"] * share
+                for p, share in zip(places, shares)
+            }
+        return table
+
+    def activity_benefit(self, agent, subtype, place_id):
+        """The activity benefit V_ik of a leisure outing of ``subtype`` at
+        ``place_id`` (Uğurel & Yabe 2026, Eq. 2): ``beta_i . x_k`` over the
+        venue's type, quality, popularity and interest match,
+
+            V = pref_i,s * T_s + quality * Q_k + popularity * P_k + match * M_ik
+
+        (params.ACTIVITY_BENEFIT). No motivation, attitude or personality term.
+
+        The one definition of V: the agent weighs its evening's options with
+        it (Agent.plan_day), the trip is credited with it on arrival (so it is
+        the V of the welfare metric ``leisure_net_utility`` and of the
+        like/dislike the platform learns from), and the Oracle ranks with it,
+        so what an agent expects, what the oracle optimises and what the run
+        is scored on cannot drift apart.
+
+        An outing with no catalog venue (``place_id == ""``, the fallback when
+        a subtype has no POI) has no venue to rate, so it is credited with the
+        type term alone.
+        """
         seg_cfg = params.LEISURE_SEGMENTS.get(subtype, {})
-        return (
-            seg_cfg.get("activity_utility", 0.0)
-            + uw["activity_intrinsic_coeff"] * agent.motivation_weights["intrinsic"]
-            + uw["activity_escape_coeff"] * agent.motivation_weights["escape"]
-            + self.taste_bonus(agent, place_id)
-        )
+        value = seg_cfg.get("activity_utility", 0.0) * agent.leisure_preferences.get(subtype, 1.0)
+        if not place_id or place_id not in self.place_by_id:
+            return value
+        return value + self._venue_benefits(subtype).get(place_id, 0.0) + self.taste_bonus(agent, place_id)
 
     def sample_poi(self, subtype, origin, rng, max_km=None):
         """Sample an organic destination POI for a leisure subtype.
@@ -452,18 +487,18 @@ class Simulation:
 
     def expected_activity_utility(self, agent, subtype, origin, max_km=None):
         """The activity benefit the agent can expect from an organic outing of
-        ``subtype`` from ``origin``: :meth:`realised_activity_utility` averaged
-        over the venues it would choose between on its own, each weighted by
-        the probability :meth:`sample_poi` picks it. Only the taste match
-        varies across venues, so this is the venue-independent benefit plus the
-        match bonus times the chance of landing on a match."""
-        base = self.realised_activity_utility(agent, subtype, "")
+        ``subtype`` from ``origin``: :meth:`activity_benefit` averaged over the
+        venues it would choose between on its own, each weighted by the
+        probability :meth:`sample_poi` picks it. The type term is the same at
+        every venue; quality, popularity and the taste match are averaged."""
+        base = self.activity_benefit(agent, subtype, "")
         if not self._pois_by_subtype.get(subtype):
             return base
         places, cum_weights, total = self._venue_draw(subtype, origin, max_km)
         if not places:
             return base
-        bonus = [self.taste_bonus(agent, p.place_id) for p in places]
+        venue = self._venue_benefits(subtype)
+        bonus = [venue.get(p.place_id, 0.0) + self.taste_bonus(agent, p.place_id) for p in places]
         if total <= 0:
             return base + sum(bonus) / len(bonus)
         weights = [c - p for c, p in zip(cum_weights, [0.0, *cum_weights[:-1]])]
@@ -973,7 +1008,10 @@ class Simulation:
             agent.preferences["cost"] = 0.85
         else:
             agent.preferences["cost"] = 1.0
-        agent.preferences["time"] = 1.1 if time_window == "weekday evening" else 0.95
+        # The time weight keeps its base draw (AGENT_DEFAULTS["pref_time_range"])
+        # and the survey shifts of Agent._refresh_behavior_from_survey. It used
+        # to be set from the time window, which is the same for every agent, so
+        # it replaced each agent's own weight with one constant.
         # travel_affinity and status_seeking keep the base draw from
         # AGENT_DEFAULTS and the shifts applied in
         # Agent._refresh_behavior_from_survey. Their former overrides keyed off
@@ -1258,6 +1296,12 @@ class Simulation:
         return random.Random(f"{purpose}:{self.seed}:{agent.id}:{day_index}")
 
     def _plan_agents_for_day(self, day_index):
+        # Freeze the venues' ratings and footfall as they stand this morning.
+        # Agents and recommenders read this published state all day: a venue
+        # is worth the same when the evening is planned, when a platform ranks
+        # it and when the trip is credited (see _venue_benefits).
+        self.place_dynamics.publish()
+        self._venue_benefit_tables = {}
         rs_for_agent = self.recommender_stack if self.use_recommenders else None
         for agent in self.agents:
             # The day's travel and feedback draws, used by run_day.
@@ -1645,7 +1689,7 @@ class Simulation:
         travel_utility = sum(attrs.values()) + sum(constants.values())
         activity_utility = 0.0
         if with_activity and next_activity.type == "leisure" and next_activity.subtype:
-            activity_utility = self.realised_activity_utility(
+            activity_utility = self.activity_benefit(
                 agent, next_activity.subtype, next_activity.place_id)
         utility = travel_utility + activity_utility
 
@@ -1715,7 +1759,7 @@ class Simulation:
 
     # ── Planning (the ex-ante price of a venue) ──────────────────────────────
 
-    def _leg_expected_cost(self, agent, origin, destination, stop, gen_cost_weight):
+    def _leg_expected_cost(self, agent, origin, destination, stop):
         """Generalised cost the agent can expect on one leg, in utility units,
         or None when no permitted mode makes the leg.
 
@@ -1723,19 +1767,19 @@ class Simulation:
         (time x value of time + money, the paper's C) weighted by the
         probability that THIS agent picks that mode under its own decision
         rule (:meth:`mode_choice_probabilities`, computed from the same full
-        utilities the departure will use). ``gen_cost_weight`` is the agent's
-        trip-burden multiplier: how heavily it perceives the cost, not which
-        mode it expects to take.
+        utilities the departure will use). Nothing else scales it: how
+        burdensome travel is to this agent is its value of time and its time
+        and cost weights (paper Eq. 3), which ``gen_cost`` already carries,
+        and the welfare metric charges the realised trip the same way.
         """
         outcomes = self._leg_outcomes(agent, origin, destination, stop, planning=True)
         if not outcomes:
             return None
         denom = params.UTILITY_WEIGHTS["gen_cost_denominator"]
         probs = self.mode_choice_probabilities(agent, outcomes)
-        return gen_cost_weight * sum(p * outcomes[m]["gen_cost"] for m, p in probs.items()) / denom
+        return sum(p * outcomes[m]["gen_cost"] for m, p in probs.items()) / denom
 
-    def planned_trip_disutility(self, agent, origin, destination, subtype,
-                                gen_cost_weight=1.0):
+    def planned_trip_disutility(self, agent, origin, destination, subtype):
         """Expected travel cost of getting from ``origin`` to ``destination``,
         in utility units. None when no permitted mode makes the leg.
 
@@ -1762,7 +1806,7 @@ class Simulation:
         trip is ever credited with it. See Agent._price_trip.
         """
         return self._leg_expected_cost(agent, origin, destination,
-                                       _Stop("leisure", subtype, False), gen_cost_weight)
+                                       _Stop("leisure", subtype, False))
 
     def reach_limit_km(self, agent):
         """Straight-line bound on how far the agent can travel at all, or None

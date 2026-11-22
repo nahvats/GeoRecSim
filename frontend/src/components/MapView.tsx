@@ -3,8 +3,9 @@ import maplibregl from "maplibre-gl";
 import { MapboxOverlay } from "@deck.gl/mapbox";
 import { ScatterplotLayer } from "@deck.gl/layers";
 import { TripsLayer } from "@deck.gl/geo-layers";
-import { getPois, getTimeline, getTripGeometry } from "../api";
-import type { BBox, Poi, RunMeta, Trip, Stay, TripGeometry } from "../types";
+import { getDay, getPois, getTripGeometry } from "../api";
+import type { BBox, Poi, RGB, RunMeta, TripGeometry } from "../types";
+import { indexDay, tripActive, tripGeometryOf, tripPosition, type DayData } from "../dayData";
 
 const DAY = 1440;
 const TRAIL = 60; // minutes of trail for the inspected trip
@@ -14,6 +15,16 @@ const TRAIL = 60; // minutes of trail for the inspected trip
 const MIN_SEC_PER_DAY = 1;
 const MAX_SEC_PER_DAY = 90;
 const DEFAULT_SEC_PER_DAY = 30;
+
+// Days held in memory: the one playing, the next (fetched ahead so midnight is
+// seamless) and the one just left. A day is a few MB once parsed, so this caps
+// the tab's map data at ~10-15 MB however long it plays; a day evicted here
+// still comes back from the browser's HTTP cache (a 304, no download).
+const MAX_CACHED_DAYS = 3;
+// A day that failed to load is retried after this long, not every frame.
+const RETRY_MS = 3000;
+
+const IN_TRANSIT: RGB = [230, 80, 60];
 
 const MAP_STYLE = "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json";
 
@@ -25,25 +36,16 @@ interface MapViewProps {
 
 interface Marker {
   position: [number, number];
-  color: [number, number, number];
+  color: RGB;
   agentId: number;
+  trip?: number; // index into the day's trips, when in transit
   tripId?: string;
+  dayKey: string;
   label: string;
 }
 
-interface Want {
-  day: number;
-  bbox: BBox | undefined;
-  key: string;
-}
-
-function keyOf(
-  day: number,
-  bbox: BBox | undefined,
-  seed: number,
-  condition: string
-): string {
-  return `${condition}|${seed}|${day}|${bbox ? bbox.map((n) => n.toFixed(3)).join(",") : ""}`;
+function dayKeyOf(condition: string, seed: number, day: number): string {
+  return `${condition}|${seed}|${day}`;
 }
 
 /** Time span for one (condition, seed), falling back to the study's full length. */
@@ -51,19 +53,9 @@ function spanOf(run: RunMeta, condition: string, seed: number): number {
   return run.time_spans?.[condition]?.[String(seed)] ?? run.num_days * DAY;
 }
 
-// Piecewise-linear position along a downsampled trip at minute t -> [lon, lat].
-function interp(trip: Trip, t: number): [number, number] {
-  const ts = trip.timestamps;
-  const p = trip.path;
-  if (t <= ts[0]) return p[0];
-  if (t >= ts[ts.length - 1]) return p[p.length - 1];
-  for (let i = 1; i < ts.length; i++) {
-    if (ts[i] >= t) {
-      const f = (t - ts[i - 1]) / (ts[i] - ts[i - 1] || 1);
-      return [p[i - 1][0] + (p[i][0] - p[i - 1][0]) * f, p[i - 1][1] + (p[i][1] - p[i - 1][1]) * f];
-    }
-  }
-  return p[p.length - 1];
+/** Last day window (the server stores 0 .. floor(span / 1440)). */
+function lastDayOf(span: number): number {
+  return Math.max(0, Math.floor(span / DAY));
 }
 
 function fmtClock(t: number): string {
@@ -72,6 +64,10 @@ function fmtClock(t: number): string {
   const hh = String(Math.floor(m / 60) % 24).padStart(2, "0");
   const mm = String(Math.floor(m) % 60).padStart(2, "0");
   return `Day ${day} · ${hh}:${mm}`;
+}
+
+function isAbort(err: unknown): boolean {
+  return err instanceof DOMException && err.name === "AbortError";
 }
 
 export default function MapView({ run, seed, condition }: MapViewProps) {
@@ -85,29 +81,29 @@ export default function MapView({ run, seed, condition }: MapViewProps) {
   const speedRef = useRef(DAY / DEFAULT_SEC_PER_DAY); // simulated minutes per real second
   const lastRef = useRef(performance.now());
 
-  // Streamed data for the current window+viewport.
-  const tripsByAgent = useRef<Map<number, Trip[]>>(new Map());
-  const staysByAgent = useRef<Map<number, Stay[]>>(new Map());
+  // Day cache (insertion order = recency) and the fetches in flight. The loop
+  // asks for the day playing and, once that is in, the next one; anything else
+  // in flight is aborted, so a fast scrub never piles up requests.
+  const daysRef = useRef<Map<string, DayData>>(new Map());
+  const inflightRef = useRef<Map<string, AbortController>>(new Map());
+  const failedRef = useRef<Map<string, number>>(new Map()); // key -> when it failed
   const poisRef = useRef<Poi[]>([]);
+  const poiAbortRef = useRef<AbortController | null>(null);
   const selectedTripRef = useRef<TripGeometry | null>(null);
 
-  // Single-in-flight data pump: `want` is the desired (day, viewport); `loadedKey`
-  // is what's currently in the refs. The loop nudges `want`; the pump reconciles.
-  const loadingRef = useRef(false);
-  const wantRef = useRef<Want>({ day: 0, bbox: undefined, key: "" });
-  const loadedKeyRef = useRef<string>("");
-
   // Which (condition, seed) is being shown, and its time span. Held in refs so
-  // the rAF loop and pump (defined once per map init) always read the live value,
-  // and a separate effect can swap data without re-creating the map.
+  // the rAF loop (defined once per map init) always reads the live value, and a
+  // separate effect can swap data without re-creating the map.
   const seedRef = useRef(seed);
   const conditionRef = useRef(condition);
   const shownRef = useRef(`${condition}|${seed}`); // last pair the swap effect acted on
   const timeSpanRef = useRef(spanOf(run, condition, seed));
-  const pumpRef = useRef<(() => void) | null>(null);
+  const syncRef = useRef<(() => void) | null>(null);
+  const loadPoisRef = useRef<(() => void) | null>(null);
 
   const clockRef = useRef<HTMLSpanElement | null>(null);
   const scrubRef = useRef<HTMLInputElement | null>(null);
+  const loadingShownRef = useRef(false);
 
   const [playing, setPlaying] = useState(true);
   const [secPerDay, setSecPerDay] = useState(DEFAULT_SEC_PER_DAY);
@@ -124,37 +120,47 @@ export default function MapView({ run, seed, condition }: MapViewProps) {
     return [b.getSouth(), b.getWest(), b.getNorth(), b.getEast()];
   }
 
-  function markersAt(t: number): Marker[] {
+  function dayIndexAt(t: number): number {
+    return Math.min(Math.floor(t / DAY), lastDayOf(timeSpanRef.current));
+  }
+
+  function currentDayKey(): string {
+    return dayKeyOf(conditionRef.current, seedRef.current, dayIndexAt(timeRef.current));
+  }
+
+  function markersAt(day: DayData | undefined, dayKey: string, t: number): Marker[] {
     const out: Marker[] = [];
-    const tba = tripsByAgent.current;
-    const sba = staysByAgent.current;
-    for (const [agentId, trips] of tba) {
-      let moving: Trip | null = null;
-      for (const tr of trips) {
-        if (t >= tr.timestamps[0] && t <= tr.timestamps[tr.timestamps.length - 1]) {
-          moving = tr;
+    if (!day) return out;
+    const p = day.payload;
+    const tr = p.trips;
+    const st = p.stays;
+    for (const [agentId, idx] of day.byAgent) {
+      let placed = false;
+      for (const i of idx.trips) {
+        if (tripActive(day, i, t)) {
+          const mode = p.modes[tr.mode[i]];
+          out.push({
+            position: tripPosition(day, i, t),
+            color: IN_TRANSIT,
+            agentId,
+            trip: i,
+            tripId: tr.id[i],
+            dayKey,
+            label: `Agent ${agentId} · in transit${mode ? ` (${mode})` : ""}`,
+          });
+          placed = true;
           break;
         }
       }
-      if (moving) {
-        out.push({
-          position: interp(moving, t),
-          color: [230, 80, 60],
-          agentId,
-          tripId: moving.trip_id,
-          label: `Agent ${agentId} · in transit${moving.mode ? ` (${moving.mode})` : ""}`,
-        });
-      }
-    }
-    for (const [agentId, stays] of sba) {
-      if (tba.has(agentId) && out.some((m) => m.agentId === agentId)) continue;
-      for (const st of stays) {
-        if (t >= st.t0 && t <= st.t1) {
+      if (placed) continue;
+      for (const j of idx.stays) {
+        if (t >= st.t0[j] && t <= st.t1[j]) {
           out.push({
-            position: [st.lon, st.lat],
-            color: st.color,
+            position: [st.lon[j], st.lat[j]],
+            color: p.state_colors[st.state[j]],
             agentId,
-            label: `Agent ${agentId} · ${st.state}`,
+            dayKey,
+            label: `Agent ${agentId} · ${p.states[st.state[j]]}`,
           });
           break;
         }
@@ -165,6 +171,7 @@ export default function MapView({ run, seed, condition }: MapViewProps) {
 
   function buildLayers(t: number) {
     const sel = selectedTripRef.current;
+    const dayKey = currentDayKey();
     const layers: any[] = [
       new ScatterplotLayer({
         id: "pois",
@@ -200,7 +207,7 @@ export default function MapView({ run, seed, condition }: MapViewProps) {
     layers.push(
       new ScatterplotLayer({
         id: "agents",
-        data: markersAt(t),
+        data: markersAt(daysRef.current.get(dayKey), dayKey, t),
         getPosition: (d: Marker) => d.position,
         getFillColor: (d: Marker) => d.color,
         getRadius: 14,
@@ -216,19 +223,26 @@ export default function MapView({ run, seed, condition }: MapViewProps) {
     return layers;
   }
 
+  /** Drop every loaded day and abort every fetch (a seed/condition switch, unmount). */
+  function resetDays() {
+    for (const ctl of inflightRef.current.values()) ctl.abort();
+    inflightRef.current.clear();
+    daysRef.current.clear();
+    failedRef.current.clear();
+  }
+
   // ── Map init (once per run) ───────────────────────────────────────────────
   useEffect(() => {
     if (!containerRef.current) return;
 
-    // Reset load state for this (re)mount so a stale in-flight flag from a prior
-    // mount (React StrictMode / run change) can't wedge the pump.
-    loadingRef.current = false;
-    loadedKeyRef.current = "";
-    wantRef.current = { day: 0, bbox: undefined, key: "" };
+    // Reset load state for this (re)mount so nothing from a prior mount (React
+    // StrictMode / run change) leaks into this one.
+    resetDays();
     seedRef.current = seed;
     conditionRef.current = condition;
     shownRef.current = `${condition}|${seed}`;
     timeSpanRef.current = spanOf(run, condition, seed);
+    timeRef.current = 0;
 
     // Open framed on the principal city (where POIs and leisure live); the
     // full metro — suburban homes, commutes — is one zoom-out away.
@@ -263,52 +277,88 @@ export default function MapView({ run, seed, condition }: MapViewProps) {
     });
     overlayRef.current = overlay;
 
-    // Fetch the wanted day-window + viewport. Exactly one runs at a time; if the
-    // desired window changed while loading, it re-runs once on completion. This
-    // replaces the old per-frame fetch (which dispatched ~60 self-superseding
-    // requests/sec and could stall for minutes before any "won").
-    async function pump() {
-      if (loadingRef.current) return;
-      const want = wantRef.current;
-      if (want.key === loadedKeyRef.current) return;
-      loadingRef.current = true;
-      setLoading(true);
-      const sd = seedRef.current;
+    // Start fetching one day unless it is loaded, in flight, or failed recently.
+    function request(day: number) {
       const cond = conditionRef.current;
-      const t0 = want.day * DAY;
-      const t1 = Math.min(timeSpanRef.current, t0 + DAY);
-      try {
-        const [timeline, pois] = await Promise.all([
-          getTimeline(runId, t0, t1, want.bbox, sd, cond),
-          // POIs are condition-independent — keyed by seed only.
-          getPois(runId, want.bbox, sd),
-        ]);
-        const tba = new Map<number, Trip[]>();
-        for (const tr of timeline.trips) {
-          const arr = tba.get(tr.agent_id) ?? [];
-          arr.push(tr);
-          tba.set(tr.agent_id, arr);
-        }
-        const sba = new Map<number, Stay[]>();
-        for (const st of timeline.stays) {
-          const arr = sba.get(st.agent_id) ?? [];
-          arr.push(st);
-          sba.set(st.agent_id, arr);
-        }
-        tripsByAgent.current = tba;
-        staysByAgent.current = sba;
-        poisRef.current = pois;
-        loadedKeyRef.current = want.key;
-      } catch (err) {
-        console.error("loadWindow failed", err);
-      } finally {
-        loadingRef.current = false;
-        setLoading(false);
-      }
-      // Desired window moved while we were loading → reconcile once more.
-      if (wantRef.current.key !== loadedKeyRef.current) void pump();
+      const sd = seedRef.current;
+      const key = dayKeyOf(cond, sd, day);
+      if (daysRef.current.has(key) || inflightRef.current.has(key)) return;
+      const failedAt = failedRef.current.get(key);
+      if (failedAt !== undefined && performance.now() - failedAt < RETRY_MS) return;
+      const ctl = new AbortController();
+      inflightRef.current.set(key, ctl);
+      getDay(runId, day, sd, cond, ctl.signal)
+        .then((payload) => {
+          if (inflightRef.current.get(key) !== ctl) return; // reset while loading
+          const days = daysRef.current;
+          days.set(key, indexDay(payload));
+          failedRef.current.delete(key);
+          // Evict the least recently used, never the day playing.
+          const keep = currentDayKey();
+          for (const k of days.keys()) {
+            if (days.size <= MAX_CACHED_DAYS) break;
+            if (k !== keep && k !== key) days.delete(k);
+          }
+        })
+        .catch((err) => {
+          if (isAbort(err)) return;
+          console.error(`loading day ${day + 1} failed`, err);
+          if (inflightRef.current.get(key) === ctl) failedRef.current.set(key, performance.now());
+        })
+        .finally(() => {
+          if (inflightRef.current.get(key) === ctl) inflightRef.current.delete(key);
+        });
     }
-    pumpRef.current = pump;
+
+    // Reconcile the day cache with the clock: the day playing first, then the
+    // one after it (day 1 again at the end, since playback loops). Called every
+    // frame; all of it is a few map lookups unless something has to start.
+    function sync() {
+      const day = dayIndexAt(timeRef.current);
+      const last = lastDayOf(timeSpanRef.current);
+      const next = day >= last ? 0 : day + 1;
+      const cond = conditionRef.current;
+      const sd = seedRef.current;
+      const curKey = dayKeyOf(cond, sd, day);
+      const nextKey = dayKeyOf(cond, sd, next);
+      for (const [k, ctl] of inflightRef.current) {
+        if (k !== curKey && k !== nextKey) {
+          ctl.abort();
+          inflightRef.current.delete(k);
+        }
+      }
+      const days = daysRef.current;
+      const cur = days.get(curKey);
+      if (cur) {
+        days.delete(curKey); // refresh recency
+        days.set(curKey, cur);
+        if (next !== day) request(next);
+      } else {
+        request(day);
+      }
+      const isLoading = !cur;
+      if (isLoading !== loadingShownRef.current) {
+        loadingShownRef.current = isLoading;
+        setLoading(isLoading);
+      }
+    }
+    syncRef.current = sync;
+
+    // POIs depend on the seed and the viewport only — never on the day — so
+    // they load on their own: at open, after a pan/zoom, on a seed switch.
+    function loadPois() {
+      poiAbortRef.current?.abort();
+      const ctl = new AbortController();
+      poiAbortRef.current = ctl;
+      getPois(runId, currentBBox(), seedRef.current, ctl.signal)
+        .then((pois) => {
+          if (poiAbortRef.current === ctl) poisRef.current = pois;
+        })
+        .catch((err) => {
+          if (!isAbort(err)) console.error("loading POIs failed", err);
+        });
+    }
+    loadPoisRef.current = loadPois;
 
     let frame = 0;
     let lastClock = 0;
@@ -320,16 +370,7 @@ export default function MapView({ run, seed, condition }: MapViewProps) {
         if (timeRef.current > timeSpanRef.current) timeRef.current = 0;
       }
       const t = timeRef.current;
-      // Want the day-window for the current clock position; pump reconciles.
-      const dayIndex = Math.floor(t / DAY);
-      if (dayIndex !== wantRef.current.day) {
-        wantRef.current = {
-          ...wantRef.current,
-          day: dayIndex,
-          key: keyOf(dayIndex, wantRef.current.bbox, seedRef.current, conditionRef.current),
-        };
-      }
-      void pump();
+      sync();
       overlay.setProps({ layers: buildLayers(t) });
       if (scrubRef.current && document.activeElement !== scrubRef.current) {
         scrubRef.current.value = String(t);
@@ -343,39 +384,48 @@ export default function MapView({ run, seed, condition }: MapViewProps) {
       frame = requestAnimationFrame(loop);
     };
 
+    // The first day starts loading now, in parallel with the basemap, rather
+    // than after the map's load event.
+    sync();
+
     const onLoad = () => {
       map.addControl(overlay as unknown as maplibregl.IControl);
-      const bbox = currentBBox();
-      wantRef.current = { day: 0, bbox, key: keyOf(0, bbox, seedRef.current, conditionRef.current) };
-      void pump();
+      loadPois();
+      lastRef.current = performance.now();
       frame = requestAnimationFrame(loop);
     };
     map.on("load", onLoad);
 
-    // Re-stream on pan/zoom (debounced) for viewport culling.
+    // Only the POIs are viewport-culled; the day's agents are metro-wide.
     let moveTimer: number | undefined;
     const onMoveEnd = () => {
       window.clearTimeout(moveTimer);
-      moveTimer = window.setTimeout(() => {
-        const bbox = currentBBox();
-        wantRef.current = {
-          ...wantRef.current,
-          bbox,
-          key: keyOf(wantRef.current.day, bbox, seedRef.current, conditionRef.current),
-        };
-        void pump();
-      }, 250);
+      moveTimer = window.setTimeout(loadPois, 250);
     };
     map.on("moveend", onMoveEnd);
 
-    // Click an agent dot -> fetch its current trip's full geometry (on demand).
+    // Click an in-transit dot -> trace its route. The route is already in the
+    // loaded day, so this needs no request (the endpoint is only a fallback).
     overlay.setProps({
       onClick: ({ object }: any) => {
-        if (object && object.tripId) {
-          void getTripGeometry(runId, object.tripId, seedRef.current, conditionRef.current).then((g) => {
-            selectedTripRef.current = g;
-            setInspected(object.tripId);
-          });
+        if (object && object.trip !== undefined) {
+          const day = daysRef.current.get(object.dayKey);
+          if (day) {
+            const geom = tripGeometryOf(day, object.trip);
+            selectedTripRef.current = geom;
+            setInspected(geom.trip_id);
+          } else {
+            // The dot's day was evicted between frame and click (a click right
+            // at a day change): ask the server instead.
+            const pair = shownRef.current;
+            void getTripGeometry(runId, object.tripId, seedRef.current, conditionRef.current)
+              .then((geom) => {
+                if (shownRef.current !== pair) return; // switched meanwhile
+                selectedTripRef.current = geom;
+                setInspected(geom.trip_id);
+              })
+              .catch((err) => console.error("loading trip route failed", err));
+          }
         } else {
           selectedTripRef.current = null;
           setInspected(null);
@@ -386,9 +436,13 @@ export default function MapView({ run, seed, condition }: MapViewProps) {
     return () => {
       cancelAnimationFrame(frame);
       window.clearTimeout(moveTimer);
+      poiAbortRef.current?.abort();
+      resetDays();
       map.remove();
       mapRef.current = null;
       overlayRef.current = null;
+      syncRef.current = null;
+      loadPoisRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [runId]);
@@ -401,23 +455,19 @@ export default function MapView({ run, seed, condition }: MapViewProps) {
   useEffect(() => {
     const pair = `${condition}|${seed}`;
     if (shownRef.current === pair) return; // initial render handled by map init
+    const seedChanged = seedRef.current !== seed;
     shownRef.current = pair;
     seedRef.current = seed;
     conditionRef.current = condition;
     timeSpanRef.current = spanOf(run, condition, seed);
-    // Drop the old run's geometry so its dots/paths clear immediately, then force
-    // the single-flight pump to refetch this (condition, seed) window.
-    tripsByAgent.current = new Map();
-    staysByAgent.current = new Map();
+    // Free the old pair's days at once (dots clear immediately) and load the
+    // new pair's day at the same clock time.
+    resetDays();
     selectedTripRef.current = null;
     setInspected(null);
     if (timeRef.current > timeSpanRef.current) timeRef.current = 0;
-    loadedKeyRef.current = "";
-    wantRef.current = {
-      ...wantRef.current,
-      key: keyOf(wantRef.current.day, wantRef.current.bbox, seed, condition),
-    };
-    pumpRef.current?.();
+    syncRef.current?.();
+    if (seedChanged) loadPoisRef.current?.(); // POIs depend on the seed only
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [seed, condition]);
 
@@ -469,7 +519,7 @@ export default function MapView({ run, seed, condition }: MapViewProps) {
           onChange={onSpeed}
           className="speed"
         />
-        {loading && <span className="loading-dot" title="streaming viewport data" />}
+        {loading && <span className="loading-dot" title="loading this day's trips" />}
       </div>
       {inspected && (
         <div className="inspect-chip" onClick={clearInspect}>

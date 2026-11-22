@@ -81,8 +81,8 @@ class Agent:
         # keep the work-anchored day they have always had.
         self.is_employed = bool(is_employed)
 
-        # Value of time: a fraction of the hourly wage equivalent, not the whole
-        # of it. Small (2012) — the paper's own citation for VOT — puts the value
+        # Value of time: a fraction of the hourly wage equivalent (income over
+        # 2,080 work hours, the paper's Appendix C.2), not the whole of it. Small (2012) — the paper's own citation for VOT — puts the value
         # of travel time savings at about half the wage rate. Non-earners take
         # half again, because the survey reports HOUSEHOLD income and the wage
         # equivalent is not theirs to begin with.
@@ -562,44 +562,29 @@ class Agent:
             ),
         }
 
-    def _subtype_personality_adjustment(self, subtype):
-        """Adjust leisure subtype utility using latent and item-level signals."""
-        sb = params.SURVEY_BEHAVIOR_PARAMS["subtype_utility_shift"]
-        bc = self.behavioral_coefficients
-        adjustment = 0.0
-        if subtype in sb["social_subtypes"]:
-            adjustment += sb["social_bonus"] * (bc["social_orientation"] - 0.5)
-        if subtype in sb["exploration_subtypes"]:
-            adjustment += sb["exploration_bonus"] * (bc["variety_seeking"] - 0.5)
-        if subtype in sb["planned_subtypes"]:
-            adjustment += sb["planned_bonus"] * (bc["planning_orientation"] - 0.5)
-        if subtype in sb["spontaneous_subtypes"]:
-            adjustment += sb["spontaneous_bonus"] * (self.survey_items["spontaneity_share"] - 0.5)
-        if subtype in sb["outdoor_subtypes"]:
-            adjustment -= sb["outdoor_risk_penalty"] * (bc["risk_aversion"] - 0.5)
-        if subtype in sb["trend_subtypes"]:
-            adjustment += sb["trend_bonus"] * (bc["trend_susceptibility"] - 0.5)
-        return adjustment
-
     def _price_trip(self, env, origin, destination, subtype):
         """Expected disutility of getting from ``origin`` to ``destination``,
         or None when the agent has no way to make the trip.
 
-        Only the leg to the venue is charged, not the way home (see
+        An outing is charged the leg to the venue only (see
         Simulation.planned_trip_disutility). It is priced at the generalised
-        cost this agent can expect on it — time x value of time + money, the
-        paper's C — with each mode's cost
-        weighted by the probability that the agent takes that mode under its
-        own decision rule. So a venue costs what getting there will actually
-        cost THIS agent: a 600 m walk is cheap for a carless core resident, and
-        a suburban driver pays the drive. (Not the whole travel utility, whose
-        mode constants have no meaningful level, and not the logsum: see
-        Simulation.planned_trip_disutility.)
+        cost this agent can expect on it — time x value of time x its time
+        weight + money x its cost weight, the paper's C (Eq. 3) — with each
+        mode's cost weighted by the probability that the agent takes that mode
+        under its own decision rule. So a venue costs what getting there will
+        actually cost THIS agent: a 600 m walk is cheap for a carless core
+        resident, and a suburban driver pays the drive. (Not the whole travel
+        utility, whose mode constants have no meaningful level, and not the
+        logsum: see Simulation.planned_trip_disutility.)
 
         Still the ex-ante view: priced at free-flow road speed, whereas the
         realised trip is charged under the congestion it meets, which is what
-        lets an agent's expectation fall short of the outcome. The agent's
-        psychological trip-burden multiplier scales the cost, as it always has.
+        lets an agent's expectation fall short of the outcome. Nothing else
+        separates the two: the cost is not scaled by any further "trip
+        burden" factor, because the welfare metric charges the realised trip
+        its generalised cost as it is, and an agent that planned on a
+        different cost than it is charged would be choosing against its own
+        welfare by construction.
 
         One method rather than two call sites because the acceptance decision
         differences this against the agent's own pick, and the paper requires
@@ -607,18 +592,7 @@ class Agent:
         the same cost model the agent used to rank the evening's options, so it
         values travel the same way whether planning or responding."
         """
-        return env.planned_trip_disutility(
-            self, origin, destination, subtype, gen_cost_weight=self._trip_cost_weight(subtype))
-
-    def _trip_cost_weight(self, subtype):
-        """How heavily this agent perceives travel cost on a ``subtype`` outing:
-        its trip-burden multiplier, eased for outdoor activities if it does not
-        mind walking."""
-        pp = params.PARTICIPATION_PARAMS
-        weight = self._trip_disutility_multiplier()
-        if subtype in {"park", "workout_or_run"} and self.walk_tolerance_min >= pp["outdoor_walk_tol_threshold"]:
-            weight *= pp["outdoor_walk_tol_discount"]
-        return weight
+        return env.planned_trip_disutility(self, origin, destination, subtype)
 
     def record_outing(self, trip):
         """Fold a finished leisure outing, recommended or organic, into the
@@ -628,19 +602,6 @@ class Agent:
         usual = self.outing_reference.get(subtype)
         alpha = params.FEEDBACK_PARAMS["outing_reference_smoothing"]
         self.outing_reference[subtype] = value if usual is None else (1.0 - alpha) * usual + alpha * value
-
-    def _trip_disutility_multiplier(self):
-        """Scale expected travel burden from psychological and survey factors."""
-        dm = params.SURVEY_BEHAVIOR_PARAMS["trip_disutility_multiplier"]
-        bc = self.behavioral_coefficients
-        multiplier = (
-            1.0
-            + dm["risk_aversion"] * (bc["risk_aversion"] - 0.5)
-            + dm["budget_sensitivity"] * (bc["budget_sensitivity"] - 0.5)
-            - dm["variety_seeking"] * (bc["variety_seeking"] - 0.5)
-            - dm["platform_affinity"] * (bc["platform_affinity"] - 0.5)
-        )
-        return clamp(multiplier, dm["min"], dm["max"])
 
     def apply_survey_profile(self, profile):
         """Apply measured latent variables and survey items to this agent.
@@ -757,10 +718,11 @@ class Agent:
 
         ``surprise`` is the activity benefit the venue gave minus the agent's
         running average for the subtype (``outing_reference``). What does not
-        depend on the venue (the subtype's base benefit, the agent's
-        motivations) is in both and cancels, so the like reflects the venue
-        itself: whether it matched the agent's taste, measured against how
-        often its outings of that kind usually do. Consumers rate an experience
+        depend on the venue (the subtype's base benefit weighted by the
+        agent's preference for it) is in both and cancels, so the like
+        reflects the venue itself: its quality, its popularity and whether it
+        matched the agent's taste, measured against what the agent's outings
+        of that kind usually give. Consumers rate an experience
         against what they expected of it (expectation-disconfirmation), and
         they rate the place, not the journey there: travel cost is the welfare
         metric's and the gates' business, not the review's.
@@ -926,30 +888,13 @@ class Agent:
                 # No mode this agent may use reaches the place and back.
                 continue
 
-            activity_utility = seg_cfg["activity_utility"]
-            activity_utility += pp["activity_intrinsic_coeff"] * self.motivation_weights["intrinsic"]
-            activity_utility += pp["activity_escape_coeff"] * self.motivation_weights["escape"]
-            activity_utility += pp["activity_travel_affinity_coeff"] * self.attitudes["travel_affinity"]
-            activity_utility += pp["activity_pref_coeff"] * (self.leisure_preferences[subtype] - 1.0)
-            activity_utility += self._subtype_personality_adjustment(subtype)
-            # The agent knows its own taste and can see what the nearby place
-            # is, so a subtype whose closest option happens to suit it is worth
-            # more tonight. Same bonus the realised trip is scored with, so
-            # expectation and outcome are on one scale.
-            activity_utility += env.taste_bonus(self, desired_place_id)
-
-            interest_map = pp["interest_map"]
-            if subtype in interest_map.get(self.primary_interest, set()):
-                activity_utility += pp["primary_interest_bonus"]
-
-            hour = leisure_start / 60.0
-            tw_cfg = pp["time_window_bonuses"].get(self.time_window_pref)
-            if tw_cfg is not None:
-                lo, hi = tw_cfg["range"]
-                if lo <= hour <= hi:
-                    activity_utility += tw_cfg["in_range"]
-                else:
-                    activity_utility += tw_cfg["out_range"]
+            # The activity benefit V of this subtype at the place the agent
+            # would go to on its own (paper Eq. 2: type, quality, popularity
+            # and interest match). The agent knows its own taste and can see
+            # what the nearby place is, its rating and how busy it is. The
+            # same function credits the realised trip, so expectation and
+            # outcome are one quantity.
+            activity_utility = env.activity_benefit(self, subtype, desired_place_id)
 
             net_utility = activity_utility - expected_trip_disutility + rng.uniform(*pp["net_utility_noise"])
 

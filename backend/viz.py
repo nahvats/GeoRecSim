@@ -1,30 +1,36 @@
 """Server-side geometry helpers for the deck.gl frontend.
 
-The backend owns the full simulation run; the browser only ever pulls what it
-needs to draw the current time window inside the current map viewport. These
-pure functions turn a completed :class:`welfare_rs.Simulation` day into:
+The backend owns the full simulation run; the browser pulls the map data one
+simulated day at a time. These functions turn a completed
+:class:`welfare_rs.Simulation` into:
 
 * **timelines** — per-agent moving (trip) and stationary (activity) segments.
   Each route is simplified to a ~11 m tolerance and held as a float32 array, so
   an animated dot still tracks the real street geometry while the run stays
   bounded in memory (routes dominate it: they scale as agents x days x seeds).
-* **windowed trips / stays** — the trips/stays falling in a requested time
-  window and map bounding box. The client animates along these keyframes.
-* **on-demand geometry** — one trip's polyline, fetched when a dot is inspected.
+* **a day store** — the saved form of those timelines: one file per
+  (condition, seed) holding each day's playback payload (every trip and stay
+  that touches that day, metro-wide) as compact, gzipped JSON. A day request is
+  answered by sending one member's bytes as they are.
+* **on-demand geometry / positions** — one trip's polyline, or every agent's
+  position at an instant, read back from the day that holds it.
 
-Locations are ``(lat, lon)``; deck.gl wants ``[lon, lat]`` so the windowed
-outputs emit that order. No web/visualization framework is imported here — these
-are plain data transforms reused by the API layer.
+Locations are ``(lat, lon)``; deck.gl wants ``[lon, lat]`` so the payloads emit
+that order. No web/visualization framework is imported here — these are plain
+data transforms reused by the API layer.
 """
 
 from __future__ import annotations
 
+import bisect
+import gzip
+import json
 import os
+import pickle
+import zipfile
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
-
-from welfare_rs.geo import haversine_km
 
 LatLon = Tuple[float, float]
 BBox = Tuple[float, float, float, float]  # (south, west, north, east)
@@ -95,26 +101,6 @@ def _cumulative_km(path) -> np.ndarray:
     return out.astype(np.float32)
 
 
-def _position_at(path, cum, frac: float) -> LatLon:
-    """Interpolate a position along ``path`` at distance fraction ``frac``."""
-    n = len(path)
-    if n == 0:
-        return (0.0, 0.0)
-    if n == 1:
-        return (float(path[0][0]), float(path[0][1]))
-    target = max(0.0, min(1.0, frac)) * float(cum[-1])
-    i = int(np.searchsorted(cum, target, side="left"))
-    if i <= 0:
-        return (float(path[0][0]), float(path[0][1]))
-    if i >= n:
-        return (float(path[-1][0]), float(path[-1][1]))
-    a, b = float(cum[i - 1]), float(cum[i])
-    f = 0.0 if b <= a else (target - a) / (b - a)
-    lat = float(path[i - 1][0]) + (float(path[i][0]) - float(path[i - 1][0])) * f
-    lon = float(path[i - 1][1]) + (float(path[i][1]) - float(path[i - 1][1])) * f
-    return (lat, lon)
-
-
 # ── Timelines (per simulated day) ──────────────────────────────────────────────
 
 def build_timelines(sim) -> Dict[int, dict]:
@@ -162,7 +148,7 @@ def merge_day_timelines(per_day: Sequence[Dict[int, dict]]) -> Dict[int, dict]:
 
     Day ``d``'s times are shifted by ``d * 1440`` minutes so the days lay
     end-to-end, and every move is tagged with a stable ``trip_id``
-    (``"<agent>-<day>-<index>"``) the client uses to request full geometry.
+    (``"<agent>-<day>-<index>"``) that names the trip when a dot is inspected.
     """
     merged: Dict[int, dict] = {}
     for day_index, tl_day in enumerate(per_day):
@@ -186,11 +172,6 @@ def merge_day_timelines(per_day: Sequence[Dict[int, dict]]) -> Dict[int, dict]:
     return merged
 
 
-def build_trip_index(merged: Dict[int, dict]) -> Dict[str, dict]:
-    """Map ``trip_id`` -> move record, for O(1) on-demand geometry lookups."""
-    return {mv["trip_id"]: mv for tl in merged.values() for mv in tl["moves"]}
-
-
 def time_span(merged: Dict[int, dict]) -> int:
     """Largest timestamp across all moves/stays (minutes); 0 if empty."""
     hi = 0
@@ -202,146 +183,352 @@ def time_span(merged: Dict[int, dict]) -> int:
     return hi
 
 
-# ── Bounding-box helpers ────────────────────────────────────────────────────
-
 def _in_bbox(lat: float, lon: float, bbox: BBox) -> bool:
     south, west, north, east = bbox
     return south <= lat <= north and west <= lon <= east
 
 
-def _bbox_overlap(path, bbox: BBox) -> bool:
-    """True if the polyline's extent intersects the viewport bbox (so a trip
-    passing through the view is kept even when its endpoints are off-screen)."""
-    south, west, north, east = bbox
-    p = np.asarray(path, dtype=np.float64).reshape(-1, 2)
-    if p.size == 0:
-        return False
-    if p[:, 0].max() < south or p[:, 0].min() > north:
-        return False
-    if p[:, 1].max() < west or p[:, 1].min() > east:
-        return False
-    return True
+# ── Day store (the saved map data, read back one day at a time) ─────────────────
+#
+# One zip per (condition, seed): ``meta.json`` plus one member per day window,
+# each that day's playback payload as compact JSON, gzipped. The members are
+# compressed already, so the zip itself is ZIP_STORED, and the server answers a
+# day request by sending a member's bytes untouched (Content-Encoding: gzip) —
+# no unpickling, no scanning the other 99 days, no re-encoding.
+#
+# This replaces a single pickle of the whole run, which every first view had to
+# load in full: ~9 s and 1.45 GB for 2,000 agents x 100 days, and then ~2 s per
+# request to scan every day for the one wanted.
+#
+# A payload holds parallel arrays rather than one object per trip, so the
+# browser parses it fast and the colour is sent once per mode, not per trip:
+#
+#   trips:  agent, id, mode, purpose (indices into modes/purposes), and
+#           offset (n+1 entries) slicing the flat point arrays path
+#           ([lon, lat, lon, lat, ...], integers / path_scale) and time (one
+#           timestamp per point, integers / time_scale).
+#   stays:  agent, t0, t1, lon, lat (plain numbers), state (index into states).
+
+STORE_VERSION = 1
 
 
-# ── Windowed payloads (time + viewport culled) ─────────────────────────────────
-
-def _trip_record(mv: dict) -> dict:
-    """Compact, downsampled position keyframes for one move (deck.gl order)."""
-    path, cum = mv["path"], mv["cum"]
-    total = float(cum[-1]) or 1.0
-    t0, t1 = mv["t0"], mv["t1"]
-    timestamps = [round(t0 + (t1 - t0) * (float(c) / total), 1) for c in cum]
-    return {
-        "agent_id": int(mv["trip_id"].split("-")[0]),
-        "trip_id": mv["trip_id"],
-        "path": [[round(float(lon), 5), round(float(lat), 5)] for lat, lon in path],
-        "timestamps": timestamps,
-        "mode": mv["mode"],
-        "color": MODE_COLOR.get(mv["mode"], [200, 200, 200]),
-    }
+def store_num_days(span: int) -> int:
+    """Day windows a ``span``-minute timeline has: 0 .. span // 1440. When the
+    run ends exactly at midnight the last window is that single instant — the
+    playback clock can sit there before it wraps, so it has to exist."""
+    return int(span) // DAY_MINUTES + 1
 
 
-def window_trips(
-    merged: Dict[int, dict], t0: float, t1: float, bbox: Optional[BBox] = None
-) -> List[dict]:
-    """Downsampled trip keyframes for moves overlapping ``[t0, t1]`` (and the
-    optional viewport ``bbox``). The client interpolates dots along these."""
-    out: List[dict] = []
-    for tl in merged.values():
-        for mv in tl["moves"]:
-            if mv["t1"] < t0 or mv["t0"] > t1:
-                continue
-            if bbox is not None and not _bbox_overlap(mv["path"], bbox):
-                continue
-            out.append(_trip_record(mv))
-    return out
+def day_window(day: int, span: int) -> Tuple[int, int]:
+    """``(lo, hi)`` minutes of day ``day`` (both inclusive), clipped to the run."""
+    lo = int(day) * DAY_MINUTES
+    return lo, min(int(span), lo + DAY_MINUTES)
 
 
-def window_stays(
-    merged: Dict[int, dict], t0: float, t1: float, bbox: Optional[BBox] = None
-) -> List[dict]:
-    """Stationary segments overlapping ``[t0, t1]`` (and the optional bbox)."""
-    out: List[dict] = []
-    for aid, tl in merged.items():
-        for (s0, s1, loc, state) in tl["stays"]:
-            if s1 < t0 or s0 > t1:
-                continue
-            lat, lon = loc
-            if bbox is not None and not _in_bbox(lat, lon, bbox):
-                continue
-            out.append(
-                {
-                    "agent_id": aid,
-                    "t0": s0,
-                    "t1": s1,
-                    "lon": round(lon, 5),
-                    "lat": round(lat, 5),
-                    "state": state,
-                    "color": STATE_COLOR.get(state, [150, 150, 150]),
-                }
-            )
-    return out
+def _days_touching(a, b, n: int, span: int) -> range:
+    """Day windows a segment ``[a, b]`` overlaps, inclusive at both ends.
 
+    Inclusive because the map always fetched windows that way: a trip ending at
+    exactly 24:00 is in both days, and a trip running past midnight (a few do)
+    is in the next day too, so it never vanishes at the day change. A segment
+    with ``a > b`` (an empty stay after such a trip) is tested the same way it
+    always was.
 
-def trip_geometry(mv: dict) -> dict:
-    """Full street polyline + per-vertex timestamps for one move (on demand).
-
-    Returns the complete route (not downsampled) so the client can draw a
-    faithful TripsLayer trail for the inspected trip.
+    Closed form of "day d unless b < lo_d or a > hi_d": ``b >= lo_d`` is
+    ``d <= b // 1440``, and ``a <= hi_d`` is ``d >= ceil(a / 1440) - 1`` — plus
+    ``a <= span`` for the last window, whose end is clipped to the run.
     """
-    cum = mv["cum"]
-    # float() on both sides, as in _trip_record: `cum` is a float32 array, and
-    # without the casts every timestamp comes back a numpy.float32, which the
-    # JSON serializer refuses — a 500 on every click-to-inspect.
-    total = float(cum[-1]) or 1.0
-    t0, t1 = mv["t0"], mv["t1"]
+    if a > span:
+        return range(0)
+    first = max(0, int(-(-a // DAY_MINUTES)) - 1)
+    last = min(n - 1, int(b // DAY_MINUTES))
+    return range(first, last + 1)
+
+
+def _py(x):
+    """A numpy scalar as its Python value (json refuses numpy types)."""
+    return x.item() if hasattr(x, "item") else x
+
+
+# Trip points are sent as fixed-point integers: coordinates in units of 1e-5
+# degree (~1 m) and timestamps in tenths of a minute — the precision the map
+# has always been sent, with the client dividing back. Integers encode and parse
+# far faster than floats, and are shorter on the wire.
+PATH_SCALE = 100_000
+TIME_SCALE = 10
+
+
+def _fixed(values, ndigits: int) -> np.ndarray:
+    """``round(v, ndigits) * 10**ndigits`` for every value, as int64.
+
+    Exactly what ``round()`` gives, but vectorised (per-element ``round`` made
+    saving a 100-day run take minutes). ``np.rint`` rounds half to even, as
+    ``round`` does; the scaled product is exact for float32 input (the stored
+    routes), and any value whose product lands within a hair of a .5 tie — where
+    float64 product rounding could tip it — is redone with ``round`` itself.
+    """
+    src = np.asarray(values, dtype=np.float64).ravel()
+    scale = 10.0 ** ndigits
+    x = src * scale
+    k = np.rint(x)
+    for i in np.flatnonzero(np.abs(np.abs(x - np.floor(x)) - 0.5) < 1e-6):
+        k[i] = round(round(float(src[i]), ndigits) * scale)
+    return k.astype(np.int64)
+
+
+def _trip_points(moves: List[dict]) -> Tuple[np.ndarray, np.ndarray, List[int]]:
+    """Every move's keyframes, fixed-point, in one vectorised pass.
+
+    Returns ``(xy, time, bounds)``: move j's points are ``bounds[j]`` to
+    ``bounds[j + 1]``, its coordinates ``xy[2 * bounds[j]:2 * bounds[j + 1]]``
+    (``lon, lat, ...``). Each timestamp is ``t0 + (t1 - t0) * (cum / total)``
+    in float64, the same arithmetic the map's keyframes always came from.
+    """
+    if not moves:
+        return np.zeros(0, np.int64), np.zeros(0, np.int64), [0]
+    counts = np.array([len(mv["path"]) for mv in moves], dtype=np.int64)
+    bounds = np.zeros(len(moves) + 1, dtype=np.int64)
+    np.cumsum(counts, out=bounds[1:])
+    path = np.concatenate([np.asarray(mv["path"], dtype=np.float32).reshape(-1, 2)
+                           for mv in moves])
+    cum = np.concatenate([np.asarray(mv["cum"], dtype=np.float32)
+                          for mv in moves]).astype(np.float64)
+    last = cum[bounds[1:] - 1]
+    total = np.where(last != 0.0, last, 1.0)  # `float(cum[-1]) or 1.0`
+    t0 = np.array([_py(mv["t0"]) for mv in moves], dtype=np.float64)
+    t1 = np.array([_py(mv["t1"]) for mv in moves], dtype=np.float64)
+    owner = np.repeat(np.arange(len(moves)), counts)
+    times = t0[owner] + (t1 - t0)[owner] * (cum / total[owner])
+    return _fixed(path[:, ::-1], 5), _fixed(times, 1), bounds.tolist()
+
+
+def _stay_record(aid, s0, s1, loc, state) -> dict:
+    lat, lon = loc
     return {
-        "trip_id": mv["trip_id"],
-        "agent_id": int(mv["trip_id"].split("-")[0]),
-        "path": [[round(float(lon), 6), round(float(lat), 6)] for lat, lon in mv["path"]],
-        "timestamps": [round(t0 + (t1 - t0) * (float(c) / total), 1) for c in cum],
-        "mode": mv["mode"],
-        "purpose": mv["purpose"],
-        "color": MODE_COLOR.get(mv["mode"], [200, 200, 200]),
+        "agent_id": int(aid),
+        "t0": _py(s0),
+        "t1": _py(s1),
+        "lon": round(float(lon), 5),
+        "lat": round(float(lat), 5),
+        "state": state,
     }
 
 
-# ── Exact-instant positions (optional; full-fidelity interpolation) ─────────────
+def _vocab():
+    """``(values, code)``: ``code(v)`` is v's index in ``values``, added on first use."""
+    index: Dict[str, int] = {}
 
-def _marker_at(tl: dict, t: float):
-    """(lat, lon, state, mode) for one agent at time t, or None."""
-    for mv in tl["moves"]:
-        if mv["t0"] <= t <= mv["t1"]:
-            span = max(1, mv["t1"] - mv["t0"])
-            pos = _position_at(mv["path"], mv["cum"], (t - mv["t0"]) / span)
-            return pos[0], pos[1], "in_transit", mv["mode"]
-    for (s0, s1, loc, state) in tl["stays"]:
-        if s0 <= t <= s1:
-            return loc[0], loc[1], state, None
-    return None
+    def code(value: str) -> int:
+        i = index.get(value)
+        if i is None:
+            i = index[value] = len(index)
+        return i
+
+    return index, code
 
 
-def positions_at(merged: Dict[int, dict], t: float, bbox: Optional[BBox] = None) -> List[dict]:
-    """Every agent's compact marker at an exact instant ``t`` (minutes), with
-    in-transit agents interpolated along their real route. Viewport-culled."""
-    out: List[dict] = []
+def _pack_day(day: int, span: int, trips: List[int], metas: List[tuple], points,
+              stays: List[dict], condition: str, seed: int) -> dict:
+    """One day's payload (see the layout above). ``trips`` are indices into
+    ``metas`` (agent, trip id, mode, purpose) and ``points`` (_trip_points)."""
+    lo, hi = day_window(day, span)
+    xy, tq, bounds = points
+    modes, mode_code = _vocab()
+    purposes, purpose_code = _vocab()
+    states, state_code = _vocab()
+
+    t_agent, t_id, t_mode, t_purpose, offset = [], [], [], [], [0]
+    xy_parts, t_parts = [], []
+    for j in trips:
+        agent, trip_id, mode, purpose = metas[j]
+        t_agent.append(agent)
+        t_id.append(trip_id)
+        t_mode.append(mode_code(mode))
+        t_purpose.append(purpose_code(purpose))
+        b0, b1 = bounds[j], bounds[j + 1]
+        xy_parts.append(xy[2 * b0:2 * b1])
+        t_parts.append(tq[b0:b1])
+        offset.append(offset[-1] + (b1 - b0))
+    path = np.concatenate(xy_parts).tolist() if xy_parts else []
+    times = np.concatenate(t_parts).tolist() if t_parts else []
+
+    s_agent, s_t0, s_t1, s_lon, s_lat, s_state = [], [], [], [], [], []
+    for rec in stays:
+        s_agent.append(rec["agent_id"])
+        s_t0.append(rec["t0"])
+        s_t1.append(rec["t1"])
+        s_lon.append(rec["lon"])
+        s_lat.append(rec["lat"])
+        s_state.append(state_code(rec["state"]))
+
+    return {
+        "version": STORE_VERSION,
+        "condition": condition,
+        "seed": int(seed),
+        "day": int(day),
+        "t0": lo,
+        "t1": hi,
+        "path_scale": PATH_SCALE,
+        "time_scale": TIME_SCALE,
+        "modes": list(modes),
+        "mode_colors": [MODE_COLOR.get(m, [200, 200, 200]) for m in modes],
+        "purposes": list(purposes),
+        "states": list(states),
+        "state_colors": [STATE_COLOR.get(s, [150, 150, 150]) for s in states],
+        "trips": {"agent": t_agent, "id": t_id, "mode": t_mode, "purpose": t_purpose,
+                  "offset": offset, "path": path, "time": times},
+        "stays": {"agent": s_agent, "t0": s_t0, "t1": s_t1,
+                  "lon": s_lon, "lat": s_lat, "state": s_state},
+    }
+
+
+def _day_member(day: int) -> str:
+    return f"day/{int(day):05d}.json.gz"
+
+
+def write_day_store(path: str, merged: Dict[int, dict], span: int,
+                    condition: str, seed: int) -> None:
+    """Save a run's merged timeline as a day store at ``path`` (atomically).
+
+    Within a day, trips and stays keep the timeline's order (agent by agent,
+    then by time), the same order the map has always received them in.
+    """
+    span = int(span)
+    n = store_num_days(span)
+    trips: List[List[int]] = [[] for _ in range(n)]
+    stays: List[List[dict]] = [[] for _ in range(n)]
+    moves: List[dict] = []
+    metas: List[tuple] = []
     for aid, tl in merged.items():
-        m = _marker_at(tl, t)
-        if m is None:
+        for mv in tl["moves"]:
+            if len(mv["path"]) == 0:
+                continue  # nothing to draw (and no distance to place a dot by)
+            days = _days_touching(_py(mv["t0"]), _py(mv["t1"]), n, span)
+            if days:
+                j = len(moves)
+                moves.append(mv)
+                metas.append((int(mv["trip_id"].split("-")[0]), mv["trip_id"],
+                              mv["mode"], mv["purpose"]))
+                for d in days:
+                    trips[d].append(j)
+        for (s0, s1, loc, state) in tl["stays"]:
+            days = _days_touching(_py(s0), _py(s1), n, span)
+            if days:
+                rec = _stay_record(aid, s0, s1, loc, state)
+                for d in days:
+                    stays[d].append(rec)
+    points = _trip_points(moves)
+    del moves
+
+    # Unique per process, so a migration and the server can never share a
+    # temp file; os.replace makes whichever finishes last win, intact.
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("meta.json", json.dumps({
+                "version": STORE_VERSION, "condition": condition, "seed": int(seed),
+                "time_span": span, "num_days": n,
+            }))
+            for d in range(n):
+                body = json.dumps(_pack_day(d, span, trips[d], metas, points, stays[d],
+                                            condition, seed),
+                                  separators=(",", ":")).encode()
+                # Level 4: within 5% of level 6's size at a third of the time.
+                zf.writestr(_day_member(d), gzip.compress(body, compresslevel=4, mtime=0))
+                trips[d] = stays[d] = []  # free each day once written
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def convert_legacy_store(pkl_path: str, path: str, condition: str, seed: int) -> None:
+    """Write the day store for a run saved before day stores existed (its map
+    data is one pickle of the whole merged timeline). The pickle is left alone."""
+    with open(pkl_path, "rb") as fh:
+        data = pickle.load(fh)
+    merged = {int(k): v for k, v in data["merged"].items()}
+    write_day_store(path, merged, int(data["time_span"]), condition, seed)
+
+
+def read_day_gz(path: str, day: int) -> Optional[bytes]:
+    """Day ``day``'s payload as stored (gzipped JSON), or None if out of range."""
+    with zipfile.ZipFile(path) as zf:
+        try:
+            return zf.read(_day_member(day))
+        except KeyError:
+            return None
+
+
+def read_day(path: str, day: int) -> Optional[dict]:
+    """Day ``day``'s payload, decoded, or None if out of range."""
+    gz = read_day_gz(path, day)
+    return None if gz is None else json.loads(gzip.decompress(gz))
+
+
+def trip_geometry(payload: dict, trip_id: str) -> Optional[dict]:
+    """One trip's route + per-vertex timestamps from the day holding it, or None.
+
+    The stored route is the simplified one the dots animate along, which is the
+    route this endpoint has always returned.
+    """
+    tr = payload["trips"]
+    try:
+        i = tr["id"].index(trip_id)
+    except ValueError:
+        return None
+    a, b = tr["offset"][i], tr["offset"][i + 1]
+    flat, ps, ts = tr["path"], payload["path_scale"], payload["time_scale"]
+    m = tr["mode"][i]
+    return {
+        "trip_id": trip_id,
+        "agent_id": tr["agent"][i],
+        "path": [[flat[2 * k] / ps, flat[2 * k + 1] / ps] for k in range(a, b)],
+        "timestamps": [v / ts for v in tr["time"][a:b]],
+        "mode": payload["modes"][m],
+        "purpose": payload["purposes"][tr["purpose"][i]],
+        "color": payload["mode_colors"][m],
+    }
+
+
+def positions_at(payload: dict, t: float, bbox: Optional[BBox] = None) -> List[dict]:
+    """Every agent's marker at instant ``t`` (minutes) from the day holding t.
+    In-transit agents are interpolated along their route; viewport-culled."""
+    tr, st = payload["trips"], payload["stays"]
+    flat, times, offset = tr["path"], tr["time"], tr["offset"]
+    ps = payload["path_scale"]
+    tq = t * payload["time_scale"]  # t in the stored integer time units
+    found: Dict[int, Tuple[float, float, str, str]] = {}  # agent -> lat, lon, state, mode
+    for i, aid in enumerate(tr["agent"]):
+        a, b = offset[i], offset[i + 1]
+        if aid in found or not (times[a] <= tq <= times[b - 1]):
             continue
-        lat, lon, state, mode = m
+        k = bisect.bisect_left(times, tq, a, b)  # first vertex at or after t
+        if k == a:
+            lon, lat = flat[2 * a], flat[2 * a + 1]
+        else:
+            f = (tq - times[k - 1]) / ((times[k] - times[k - 1]) or 1)
+            lon = flat[2 * k - 2] + (flat[2 * k] - flat[2 * k - 2]) * f
+            lat = flat[2 * k - 1] + (flat[2 * k + 1] - flat[2 * k - 1]) * f
+        found[aid] = (lat / ps, lon / ps, "in_transit", payload["modes"][tr["mode"][i]])
+    for i, aid in enumerate(st["agent"]):
+        if aid not in found and st["t0"][i] <= t <= st["t1"][i]:
+            found[aid] = (st["lat"][i], st["lon"][i], payload["states"][st["state"][i]], "")
+    out: List[dict] = []
+    for aid, (lat, lon, state, mode) in found.items():
         if bbox is not None and not _in_bbox(lat, lon, bbox):
             continue
-        out.append(
-            {
-                "agent_id": aid,
-                "lon": round(lon, 5),
-                "lat": round(lat, 5),
-                "state": state,
-                "mode": mode or "",
-                "color": STATE_COLOR.get(state, [150, 150, 150]),
-            }
-        )
+        out.append({
+            "agent_id": aid,
+            "lon": round(lon, 5),
+            "lat": round(lat, 5),
+            "state": state,
+            "mode": mode,
+            "color": STATE_COLOR.get(state, [150, 150, 150]),
+        })
     return out
 
 

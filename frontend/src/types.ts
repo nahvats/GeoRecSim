@@ -231,32 +231,42 @@ export interface CreateRunResponse {
 
 export type RGB = [number, number, number];
 
-export interface Trip {
-  agent_id: number;
-  trip_id: string;
-  path: [number, number][]; // [lon, lat]
-  timestamps: number[];
-  mode: string;
-  color: RGB;
-}
-
-export interface Stay {
-  agent_id: number;
-  t0: number;
-  t1: number;
-  lon: number;
-  lat: number;
-  state: string;
-  color: RGB;
-}
-
-export interface TimelineResponse {
+/**
+ * One simulated day of map data: every trip and stay touching the day, metro-wide
+ * (GET /api/runs/{id}/day/{day}). Parallel arrays, not one object per trip; the
+ * layout is documented with viz.write_day_store on the backend.
+ */
+export interface DayPayload {
+  version: number;
   condition: string; // which condition the server actually resolved to
   seed: number;
+  day: number;
   t0: number;
   t1: number;
-  trips: Trip[];
-  stays: Stay[];
+  path_scale: number; // trips.path holds integers: degrees * path_scale
+  time_scale: number; // trips.time holds integers: minutes * time_scale
+  modes: string[];
+  mode_colors: RGB[]; // parallel to modes
+  purposes: string[];
+  states: string[];
+  state_colors: RGB[]; // parallel to states
+  trips: {
+    agent: number[];
+    id: string[];
+    mode: number[]; // index into modes
+    purpose: number[]; // index into purposes
+    offset: number[]; // trip i's points are [offset[i], offset[i + 1])
+    path: number[]; // flat [lon, lat, lon, lat, ...] / path_scale, one pair per point
+    time: number[]; // one timestamp per point, minutes / time_scale
+  };
+  stays: {
+    agent: number[];
+    t0: number[];
+    t1: number[];
+    lon: number[];
+    lat: number[];
+    state: number[]; // index into states
+  };
 }
 
 export interface TripGeometry {
