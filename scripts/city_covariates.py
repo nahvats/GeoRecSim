@@ -250,6 +250,77 @@ def acs_optional() -> pd.DataFrame:
         return pd.DataFrame(index=list(CORE_GEOS))
 
 
+# ---------------------------------------------------------------------------
+# Age and sex: ACS 2019-2023 5-year table B01001 (sex by age), read from the
+# Census "table-based summary file" (one pipe-delimited file per table, all
+# geographies, public download, no API key). Places are published there
+# directly (sumlevel 160), so no apportionment is needed. B01001 counts are
+# summed over the geographies of a city (SF + Oakland); the median age is then
+# linearly interpolated from the pooled 5-to-1-year age bins (the published
+# B01002 median cannot be pooled across two places). For single geographies
+# the interpolated median is checked against the published B01002 value.
+# ---------------------------------------------------------------------------
+ACS_SF = "https://www2.census.gov/programs-surveys/acs/summary_file/2023/table-based-SF/data/5YRData/acsdt5y2023-{t}.dat"
+# B01001 age bins per sex (E003..E025 male, E027..E049 female): lower edges in years
+AGE_EDGES = [0, 5, 10, 15, 18, 20, 21, 22, 25, 30, 35, 40, 45, 50, 55, 60, 62, 65, 67, 70, 75, 80, 85, 100]
+
+
+def _sf_geoid(kind: str, st: str, code: str) -> str:
+    return ("0500000US" if kind == "county" else "1600000US") + st + code
+
+
+def _read_sf(table: str, geoids: list[str]) -> pd.DataFrame:
+    fp = os.path.join(CACHE, "raw", f"acsdt5y2023-{table}.dat")
+    if not os.path.exists(fp):
+        os.makedirs(os.path.dirname(fp), exist_ok=True)
+        with requests.get(ACS_SF.format(t=table), stream=True, timeout=600) as r:
+            r.raise_for_status()
+            with open(fp, "wb") as f:
+                for chunk in r.iter_content(1 << 20):
+                    f.write(chunk)
+    want = set(geoids)
+    rows = []
+    with open(fp, encoding="latin-1") as f:
+        header = f.readline().rstrip("\n").split("|")
+        for line in f:
+            if line[:16] in want or line.split("|", 1)[0] in want:
+                rows.append(line.rstrip("\n").split("|"))
+    df = pd.DataFrame(rows, columns=header).set_index("GEO_ID")
+    return df.apply(pd.to_numeric, errors="coerce")
+
+
+def _median_from_bins(counts: np.ndarray, edges=AGE_EDGES) -> float:
+    cum = np.cumsum(counts)
+    half = cum[-1] / 2
+    i = int(np.searchsorted(cum, half))
+    below = cum[i - 1] if i else 0.0
+    return edges[i] + (half - below) / counts[i] * (edges[i + 1] - edges[i])
+
+
+def acs_age_sex() -> pd.DataFrame:
+    """female_share, median_age (interpolated) and age65_share per principal city."""
+    geo = {c: [_sf_geoid(*g) for g in gs] for c, gs in CORE_GEOS.items()}
+    allg = sum(geo.values(), [])
+    b1 = _read_sf("b01001", allg)
+    b2 = _read_sf("b01002", allg)
+    male = [f"B01001_E{v:03d}" for v in range(3, 26)]
+    fem = [f"B01001_E{v:03d}" for v in range(27, 50)]
+    rows = []
+    for city, gids in geo.items():
+        t = b1.loc[gids].sum()
+        bins = t[male].to_numpy(float) + t[fem].to_numpy(float)
+        ages65 = bins[AGE_EDGES.index(65):].sum()
+        rows.append({
+            "city": city,
+            "female_share": t["B01001_E026"] / t["B01001_E001"],
+            "median_age": _median_from_bins(bins),
+            "age65_share": ages65 / t["B01001_E001"],
+            # published B01002 median, only defined for single-geography cities
+            "median_age_published": b2.loc[gids[0], "B01002_E001"] if len(gids) == 1 else np.nan,
+        })
+    return pd.DataFrame(rows).set_index("city")
+
+
 SIM_CACHE = os.path.join(REPO, ".cache")   # where welfare_rs keeps boundaries/ and networks/
 
 
@@ -339,6 +410,7 @@ def network_metrics(cities=None) -> pd.DataFrame:
 
 def all_covariates(with_network: bool = True) -> pd.DataFrame:
     df = census_basics().join(acs_optional())
+    df = df.join(acs_age_sex()[["female_share", "median_age", "age65_share"]])
     if with_network:
         net = network_metrics(list(df.index))
         print("network source:", net.pop("network_source").to_dict())
