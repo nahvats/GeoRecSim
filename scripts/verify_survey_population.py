@@ -242,7 +242,7 @@ def main():
         values = {getattr(a, attr) for a in sim.agents}
         check(f"{label} constant across the population", len(values) == 1, f"{values}")
     check("primary interest grants no bonus",
-          not (params.PARTICIPATION_PARAMS["interest_map"].get(sim.agents[0].primary_interest)))
+          "primary_interest_bonus" not in params.PARTICIPATION_PARAMS)
 
     print("\n8c. MTTC motivation mixture is live")
     for key in ("derived", "intrinsic", "escape", "positionality"):

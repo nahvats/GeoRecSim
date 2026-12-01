@@ -1536,6 +1536,25 @@ def _pooled_mean(rows: List[dict], value_key: str, weight_key: str = "n") -> flo
                for r in rows) / total
 
 
+def _split_legacy_income(per_seed: List[dict]) -> List[dict]:
+    """Per-seed ``{income band: row}`` maps, with older band labels remapped.
+
+    Checkpoints saved before the survey-only grouping can hold an older label
+    (``<35k``, ``35-75k``, ``125k+``) next to the survey band it belongs to. Its
+    rows are split off into a map of their own under the survey label, so the
+    n-weighted merges below pool the two exactly as if they had been one band.
+    """
+    out = []
+    for rows in per_seed:
+        current = {b: r for b, r in rows.items() if b not in sim_metrics.LEGACY_INCOME_BANDS}
+        legacy = {sim_metrics.canonical_income_band(b): r for b, r in rows.items()
+                  if b in sim_metrics.LEGACY_INCOME_BANDS and r.get("n", 0) > 0}
+        out.append(current)
+        if legacy:
+            out.append(legacy)
+    return out
+
+
 def _agg_segment_panel(per_seed: List[dict]) -> Dict[str, dict]:
     """Merge one segmentation's ``{group: {n, mean_utility, neg_rate}}`` maps."""
     groups = {g for seed_rows in per_seed for g in seed_rows}
@@ -1564,11 +1583,12 @@ def _agg_spatial(per_seed: List[dict]) -> Dict[str, dict]:
             "median_excess_km": _pooled_mean(rows, "median_excess_km"),
         }
 
-    bands = {b for s in per_seed for b in s["by_income"]}
+    by_income = _split_legacy_income([s["by_income"] for s in per_seed])
+    bands = {b for s in by_income for b in s}
     return {
         "overall": merge([s["overall"] for s in per_seed]),
         "by_income": {
-            band: merge([s["by_income"][band] for s in per_seed if band in s["by_income"]])
+            band: merge([s[band] for s in by_income if band in s])
             for band in sorted(bands)
         },
     }
@@ -1618,7 +1638,7 @@ def _agg_metrics(per_seed: List[dict]) -> Dict[str, object]:
     category: Dict[str, Dict[str, int]] = {}
     for seed_rows in per_seed:
         for band, by_category in seed_rows["category_by_income"].items():
-            row = category.setdefault(band, {})
+            row = category.setdefault(sim_metrics.canonical_income_band(band), {})
             for name, count in by_category.items():
                 row[name] = row.get(name, 0) + count
 
@@ -1627,7 +1647,9 @@ def _agg_metrics(per_seed: List[dict]) -> Dict[str, object]:
     return {
         "per_day": _agg_per_day([s["per_day"] for s in per_seed]),
         "segments": {
-            key: _agg_segment_panel([s["segments"][key] for s in per_seed if key in s["segments"]])
+            key: _agg_segment_panel(
+                (_split_legacy_income if key == "income" else list)(
+                    [s["segments"][key] for s in per_seed if key in s["segments"]]))
             for key in sorted(segmentations)
         },
         "category_by_income": category,
@@ -2024,7 +2046,7 @@ class RunManager:
                 rows.append({
                     "lat": frame["home_lat"][i],
                     "lon": frame["home_lon"][i],
-                    "income": frame["income"][i],
+                    "income": sim_metrics.canonical_income_band(frame["income"][i]),
                     "delta": deltas,
                 })
         if len(rows) > WELFARE_MAP_MAX_POINTS:

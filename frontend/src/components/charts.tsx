@@ -164,6 +164,7 @@ export function DayLines({
   yLabel,
   height = 240,
   format,
+  zeroLine,
 }: {
   data: Record<string, number>[];
   series: string[];
@@ -171,12 +172,14 @@ export function DayLines({
   yLabel: string;
   height?: number;
   format?: (v: number) => string;
+  zeroLine?: boolean;
 }) {
   const h = useChartHeight(height);
   return (
     <ResponsiveContainer width="100%" height={h}>
       <LineChart data={data} margin={{ top: 6, right: 12, bottom: 4, left: 4 }}>
         <CartesianGrid {...GRID} />
+        {zeroLine && <ReferenceLine y={0} stroke="var(--chart-axis)" strokeWidth={1} />}
         <XAxis dataKey="day" {...AXIS} tickLine={false} height={X_AXIS_HEIGHT}
                label={{ value: "simulated day", position: "insideBottom", offset: X_TITLE_OFFSET, ...AXIS_TITLE }} />
         <YAxis {...AXIS} tickLine={false} width={62}

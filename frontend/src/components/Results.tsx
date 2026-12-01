@@ -205,6 +205,18 @@ function FeedbackLoop({
   const days = alignDays(run.conditions, metrics, "effective_places");
   const top10 = alignDays(run.conditions, metrics, "top10_share");
   const taste = alignDays(run.conditions, metrics, "recommended_rate");
+  const utility = alignDays(run.conditions, metrics, "mean_utility");
+  const treated = run.conditions.filter((c) => c !== control);
+  // Gain over the control on the same day. Each condition's day is already the
+  // mean over seeds, so this equals the mean of the per-seed paired differences.
+  const utilityGain = utility.map((row) => {
+    const out: Record<string, number> = { day: row.day };
+    const base = row[control];
+    if (typeof base === "number") {
+      for (const c of treated) if (typeof row[c] === "number") out[c] = row[c] - base;
+    }
+    return out;
+  });
   const lorenz = Object.fromEntries(
     run.conditions.map((c) => [c, metrics[c]?.lorenz ?? []])
   );
@@ -271,6 +283,22 @@ function FeedbackLoop({
             </tbody>
           </table>
         </div>
+      </Panel>
+
+      <Panel
+        title="Net utility over time"
+        hint="Mean net utility (activity benefit V − travel cost C) of each day's leisure trips, averaged over seeds. The last day is Table 1's Ū."
+      >
+        <DayLines data={utility} series={run.conditions} colors={colors}
+                  yLabel="mean net utility" format={(v) => v.toFixed(3)} />
+      </Panel>
+
+      <Panel
+        title={`Utility gain over ${condLabel(control)}`}
+        hint={<>Each condition's daily mean net utility minus the <b>{condLabel(control)}</b> control's on the same day and seeds. Above the line, the recommender leaves agents better off.</>}
+      >
+        <DayLines data={utilityGain} series={treated} colors={colors}
+                  yLabel="Δ net utility" format={(v) => (v >= 0 ? "+" : "") + v.toFixed(3)} zeroLine />
       </Panel>
     </div>
   );

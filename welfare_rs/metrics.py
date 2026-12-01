@@ -35,26 +35,56 @@ TRUST_GROUPS = 4
 
 # ── Segmentation ─────────────────────────────────────────────────────────────
 
-def income_band(income: float) -> str:
-    """Persona income band containing ``income``.
+#: The survey's Q6 household-income bands: the only bands results are grouped by.
+#: ``PERSONA_MAPPING["income_bands"]`` also holds four older persona labels
+#: (``<35k`` ... ``125k+``) that overlap these; they are only used to draw an
+#: income for a persona carrying one of those labels, never for grouping.
+SURVEY_INCOME_BANDS = (
+    "Under $25,000",
+    "$25,000 - $49,999",
+    "$50,000 - $74,999",
+    "$75,000 - $99,999",
+    "$100,000 - $149,000",
+    "$150,000 - $199,999",
+    "$200,000 or more",
+)
 
-    Matched on lower bound rather than by testing ``lo <= x <= hi``: the bands in
-    ``PERSONA_MAPPING`` have gaps between them (34,000 to 35,000), and randomly
-    generated agents draw from a continuous range that lands in those gaps.
+#: Results saved before the survey-only grouping used the older labels too: an
+#: agent went to the band with the highest lower bound at or below its income,
+#: so each older label holds exactly one slice of one survey band (and
+#: ``75k-125k``, which ties with ``$75,000 - $99,999``, never held anyone). This
+#: maps each older label onto the survey band its slice belongs to.
+LEGACY_INCOME_BANDS = {
+    "<35k": "Under $25,000",                 # 20,000-24,999
+    "35-75k": "$25,000 - $49,999",           # 35,000-49,999
+    "75k-125k": "$75,000 - $99,999",         # always empty
+    "125k+": "$100,000 - $149,000",          # 125,000-149,999
+}
+
+
+def income_band(income: float) -> str:
+    """Survey income band containing ``income``.
+
+    Matched on lower bound rather than by testing ``lo <= x <= hi``: the bands
+    have gaps between them (149,000 to 150,000), and measured incomes land in
+    those gaps.
     """
     bands = params.PERSONA_MAPPING["income_bands"]
-    ordered = sorted(bands.items(), key=lambda kv: kv[1][0])
-    label = ordered[0][0]
-    for name, (low, _high) in ordered:
-        if income >= low:
+    label = SURVEY_INCOME_BANDS[0]
+    for name in SURVEY_INCOME_BANDS:
+        if income >= bands[name][0]:
             label = name
     return label
 
 
+def canonical_income_band(label: str) -> str:
+    """A stored band label in today's survey bands (older labels are remapped)."""
+    return LEGACY_INCOME_BANDS.get(label, label)
+
+
 def income_band_order() -> List[str]:
     """Bands poorest-first, for stable chart axes."""
-    bands = params.PERSONA_MAPPING["income_bands"]
-    return [k for k, _ in sorted(bands.items(), key=lambda kv: kv[1][0])]
+    return list(SURVEY_INCOME_BANDS)
 
 
 def trust_group_labels() -> List[str]:
